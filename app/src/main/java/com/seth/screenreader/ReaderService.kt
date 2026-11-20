@@ -37,6 +37,10 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import android.view.GestureDetector
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -209,7 +213,12 @@ class ReaderService : AccessibilityService() {
     // ---------------------------------------------------------------- events
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
-        if (e == null || state == State.IDLE) return
+        if (e == null) return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            scheduleDodge()
+            return
+        }
+        if (state == State.IDLE) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
         when (e.eventType) {
@@ -255,6 +264,7 @@ class ReaderService : AccessibilityService() {
         // Switched to a different app: forget the old queue and start on the new screen.
         if (lastPkg != null && rootPkg != lastPkg) newContext()
         lastPkg = rootPkg
+        skipJunk = Prefs.skipJunk(this)
         onCaptured(appendFrom(root))
     }
 
@@ -299,13 +309,43 @@ class ReaderService : AccessibilityService() {
         depth: Int
     ) {
         if (n == null || depth > 60 || !n.isVisibleToUser) return
+        if (skipJunk && isJunkContainer(n)) return
         val t = n.text?.toString()
-        if (!t.isNullOrBlank() && !n.isPassword) {
+        if (!t.isNullOrBlank() && !n.isPassword && !(skipJunk && isJunkText(n, t))) {
             val r = Rect()
             n.getBoundsInScreen(r)
             out.add(Triple(r.top, r.left, t))
         }
         for (i in 0 until n.childCount) collect(n.getChild(i), out, depth + 1)
+    }
+
+    // ---- skip menus, buttons and toolbars
+
+    private var skipJunk = true
+    private val junkId = Regex(
+        "(^|_)(toolbar|action_?bar|app_?bar|tab_?layout|tabs?|bottom_?nav\\w*|navigation\\w*|nav_?bar|" +
+            "status_?bar|fab|snackbar|menu)(_|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** A whole toolbar / tab bar / navigation bar: nothing inside it is read. */
+    private fun isJunkContainer(n: AccessibilityNodeInfo): Boolean {
+        val id = n.viewIdResourceName
+        if (id != null && junkId.containsMatchIn(id.substringAfter('/'))) return true
+        val cn = n.className?.toString() ?: return false
+        return cn.endsWith("Toolbar") || cn.contains("ActionMenu") || cn.endsWith("TabWidget") ||
+            cn.endsWith("BottomNavigationView") || cn.endsWith("TabLayout")
+    }
+
+    /** Text of a control (button, tab, switch, short tappable label) rather than page content. */
+    private fun isJunkText(n: AccessibilityNodeInfo, t: String): Boolean {
+        val cn = n.className?.toString() ?: ""
+        if (cn.endsWith("Button") || cn.endsWith("CheckBox") || cn.endsWith("Switch") ||
+            cn.endsWith("Spinner") || cn.endsWith("Chip") || cn.endsWith("Tab") ||
+            cn.endsWith("ActionMenuItemView")
+        ) return true
+        if (n.isClickable && t.length <= 24 && t.trim().split(wsRegex).size <= 3) return true
+        return false
     }
 
     private fun onCaptured(added: Int) {
@@ -468,9 +508,10 @@ class ReaderService : AccessibilityService() {
             handler.post { speakNext() }
             return
         }
-        val text = if (baseOffset in 1 until s.text.length) s.text.substring(baseOffset) else {
+        val say = spoken(s)
+        val text = if (baseOffset in 1 until say.length) say.substring(baseOffset) else {
             baseOffset = 0
-            s.text
+            say
         }
         curOffset = baseOffset
         gen++
@@ -617,7 +658,7 @@ class ReaderService : AccessibilityService() {
         }
         currentId = null
         val cur = curSentence()
-        if (cur != null && curOffset in 1 until cur.text.length) baseOffset = curOffset
+        if (cur != null && curOffset in 1 until spoken(cur).length) baseOffset = curOffset
         stopSpeech()
         updateButton()
     }
@@ -657,14 +698,18 @@ class ReaderService : AccessibilityService() {
     private fun useNeural(lang: String): Boolean =
         Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))
 
-    private fun keyFor(s: Sentence, speed: Float) = "${s.lang}|$speed|${s.text}"
+    /** What the voice is actually given: the sentence with the pronunciation rules applied. */
+    private fun spoken(s: Sentence): String = Pron.apply(this, s.text, s.lang)
+
+    private fun keyFor(s: Sentence, speed: Float) = "${s.lang}|$speed|${spoken(s)}"
 
     private fun ensureSynth(s: Sentence, speed: Float) {
         val key = keyFor(s, speed)
         if (neuralCache.containsKey(key) || inflight.contains(key)) return
         inflight.add(key)
+        val say = spoken(s)
         synthExec.execute {
-            val audio = neural.synth(s.lang, s.text, speed)
+            val audio = neural.synth(s.lang, say, speed)
             handler.post {
                 inflight.remove(key)
                 if (audio != null) {
@@ -712,7 +757,7 @@ class ReaderService : AccessibilityService() {
         val id = "u$gen"
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
-        tts?.speak(s.text, TextToSpeech.QUEUE_FLUSH, null, id)
+        tts?.speak(spoken(s), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     private fun startPlayback(key: String) {
@@ -857,7 +902,17 @@ class ReaderService : AccessibilityService() {
             trBtn.text = if (on) "Tr ✓" else "Tr"
             toast(if (on) "Translation on: original, then translation" else "Translation off")
         }
-        val extras = listOf(prev, next, again, ocrBtn, trBtn, stop)
+        val tapBtn = button("Tap", "Tap mode: tap a sentence to read from there, long-press a word to add a pronunciation", 14f) {}
+        tapBtn.setOnClickListener {
+            setSelectMode(!selectMode)
+            tapBtn.text = if (selectMode) "Tap ✓" else "Tap"
+            tapBtnRef = tapBtn
+        }
+        tapBtnRef = tapBtn
+        val sleepBtn = button("Zz", "Sleep timer: pause reading after 15, 30 or 60 minutes", 14f) {}
+        sleepBtn.setOnClickListener { cycleSleep() }
+        sleepBtnRef = sleepBtn
+        val extras = listOf(prev, next, again, ocrBtn, trBtn, tapBtn, sleepBtn, stop)
         val toggle = button("−", "Shrink or expand the bar", 26f) { }
         toggle.setOnClickListener {
             val shrink = prev.visibility == View.VISIBLE
@@ -872,6 +927,8 @@ class ReaderService : AccessibilityService() {
         row.addView(again)
         row.addView(ocrBtn)
         row.addView(trBtn)
+        row.addView(tapBtn)
+        row.addView(sleepBtn)
         row.addView(stop)
         row.addView(toggle)
         if (Prefs.sp(this).getBoolean("barMini", false)) {
@@ -897,6 +954,8 @@ class ReaderService : AccessibilityService() {
             lp.y = savedY.coerceIn(0, dm.heightPixels - (80 * dp).toInt())
         }
 
+        barLp = lp
+        userBarY = lp.y
         var downX = 0f
         var downY = 0f
         var startX = 0
@@ -920,7 +979,9 @@ class ReaderService : AccessibilityService() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    userBarY = lp.y
                     Prefs.sp(this).edit().putInt("barX", lp.x).putInt("barY", lp.y).apply()
+                    scheduleDodge()
                     true
                 }
                 else -> true
@@ -944,6 +1005,246 @@ class ReaderService : AccessibilityService() {
         }
         overlay = null
         playBtn = null
+        barLp = null
+        tapBtnRef = null
+        sleepBtnRef = null
+    }
+
+    // ---------------------------------------------------------------- keyboard dodge
+
+    private var barLp: WindowManager.LayoutParams? = null
+    private var userBarY = 0
+    private val dodgeRunnable = Runnable { dodgeKeyboard() }
+
+    private fun scheduleDodge() {
+        handler.removeCallbacks(dodgeRunnable)
+        handler.postDelayed(dodgeRunnable, 250)
+    }
+
+    private fun keyboardTop(): Int {
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    val r = Rect()
+                    w.getBoundsInScreen(r)
+                    if (r.height() > 0) return r.top
+                }
+            }
+        } catch (e: Exception) {
+        }
+        return -1
+    }
+
+    /** Lifts the bar above the on-screen keyboard, and puts it back where it was when the keyboard closes. */
+    private fun dodgeKeyboard() {
+        val row = overlay ?: return
+        val lp = barLp ?: return
+        val dp = resources.displayMetrics.density
+        val kb = keyboardTop()
+        val h = if (row.height > 0) row.height else (60 * dp).toInt()
+        val loc = IntArray(2)
+        row.getLocationOnScreen(loc)
+        val offset = loc[1] - lp.y   // difference between screen position and layout position
+        var target = userBarY
+        if (kb > 0 && userBarY + offset + h + 6 * dp > kb) {
+            target = (kb - h - offset - (10 * dp).toInt()).coerceAtLeast(0)
+        }
+        if (lp.y != target) {
+            lp.y = target
+            try {
+                wm.updateViewLayout(row, lp)
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- sleep timer
+
+    private var sleepStep = 0
+    private var sleepBtnRef: TextView? = null
+    private val sleepMinutes = intArrayOf(0, 15, 30, 60)
+    private val sleepRunnable = Runnable {
+        sleepStep = 0
+        sleepBtnRef?.text = "Zz"
+        if (state == State.PLAYING) {
+            pauseNow()
+            toast("Sleep timer: reading paused")
+        }
+    }
+
+    private fun cycleSleep() {
+        handler.removeCallbacks(sleepRunnable)
+        sleepStep = (sleepStep + 1) % sleepMinutes.size
+        val m = sleepMinutes[sleepStep]
+        if (m > 0) {
+            handler.postDelayed(sleepRunnable, m * 60_000L)
+            sleepBtnRef?.text = "Zz ${m}m"
+            toast("Sleep timer: pause in $m minutes")
+        } else {
+            sleepBtnRef?.text = "Zz"
+            toast("Sleep timer off")
+        }
+    }
+
+    // ---------------------------------------------------------------- tap mode (tap a sentence, long-press a word)
+
+    private var selectMode = false
+    private var tapBtnRef: TextView? = null
+    private var highlightLp: WindowManager.LayoutParams? = null
+
+    private fun setSelectMode(on: Boolean) {
+        selectMode = on
+        val hv = highlightView ?: return
+        val lp = highlightLp ?: return
+        var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!on) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        lp.flags = f
+        hv.selectMode = on
+        try {
+            wm.updateViewLayout(hv, lp)
+        } catch (e: Exception) {
+        }
+        hv.invalidate()
+        tapBtnRef?.text = if (on) "Tap ✓" else "Tap"
+        if (on) {
+            toast("Tap mode: tap a sentence to read from there. Long-press a word to add a pronunciation. Scrolling is off until you tap Tap again.")
+        }
+    }
+
+    private fun nodeAt(n: AccessibilityNodeInfo?, x: Int, y: Int, depth: Int): AccessibilityNodeInfo? {
+        if (n == null || depth > 60 || !n.isVisibleToUser) return null
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        var best: AccessibilityNodeInfo? = null
+        if (r.contains(x, y) && !n.text.isNullOrBlank()) best = n
+        for (i in 0 until n.childCount) {
+            val c = nodeAt(n.getChild(i), x, y, depth + 1)
+            if (c != null) return c
+        }
+        return best
+    }
+
+    /** Index of the character under the finger, or -1 if the app doesn't report character positions. */
+    private fun charIndexAt(node: AccessibilityNodeInfo, x: Float, y: Float, full: String): Int {
+        try {
+            val len = minOf(full.length, 4000)
+            val args = Bundle()
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, len)
+            if (!node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)) return -1
+            val arr = node.extras.getParcelableArray(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY)
+                ?: return -1
+            var bestI = -1
+            var bestD = Float.MAX_VALUE
+            for (i in arr.indices) {
+                val r = arr[i] as? RectF ?: continue
+                if (r.isEmpty) continue
+                if (r.left - 2 <= x && x <= r.right + 2 && r.top - 2 <= y && y <= r.bottom + 2) return i
+                val dx = if (x < r.left) r.left - x else if (x > r.right) x - r.right else 0f
+                val dy = if (y < r.top) r.top - y else if (y > r.bottom) y - r.bottom else 0f
+                val d = dx * dx + dy * dy
+                if (d < bestD) {
+                    bestD = d
+                    bestI = i
+                }
+            }
+            return bestI
+        } catch (e: Exception) {
+            return -1
+        }
+    }
+
+    private fun onTapAt(x: Float, y: Float) {
+        val root = rootInActiveWindow ?: return
+        val node = nodeAt(root, x.toInt(), y.toInt(), 0)
+        if (node == null) {
+            toast("No text here")
+            return
+        }
+        val full = node.text?.toString() ?: return
+        val ci = charIndexAt(node, x, y, full)
+        val norm = full.replace(wsRegex, " ")
+        var target = -1
+        var fallback = -1
+        for (i in queue.indices) {
+            val q = queue[i].text
+            val st = full.indexOf(q)
+            if (st >= 0) {
+                if (ci in st until st + q.length) {
+                    target = i
+                    break
+                }
+                if (fallback < 0) fallback = i
+            } else if (fallback < 0 && norm.contains(q)) {
+                fallback = i
+            }
+        }
+        if (target < 0) target = fallback
+        if (target < 0) {
+            toast("Press play first, then tap a sentence")
+            return
+        }
+        jumpTo(target)
+    }
+
+    private fun jumpTo(i: Int) {
+        if (i !in queue.indices) return
+        idx = i
+        baseOffset = 0
+        curOffset = 0
+        currentId = null
+        stopSpeech()
+        resetPhase()
+        noNew = 0
+        waiting = false
+        state = State.PLAYING
+        updateButton()
+        speakNext()
+    }
+
+    private fun isWordChar(c: Char): Boolean {
+        if (Character.isLetterOrDigit(c) || c == '\'' || c == '’' || c == 'ـ') return true
+        val t = Character.getType(c)
+        return t == Character.NON_SPACING_MARK.toInt() || t == Character.COMBINING_SPACING_MARK.toInt() ||
+            t == Character.ENCLOSING_MARK.toInt()
+    }
+
+    private fun onLongPressAt(x: Float, y: Float) {
+        val root = rootInActiveWindow ?: return
+        val node = nodeAt(root, x.toInt(), y.toInt(), 0)
+        val full = node?.text?.toString()
+        var word = ""
+        if (node != null && full != null) {
+            val ci = charIndexAt(node, x, y, full)
+            if (ci in full.indices && isWordChar(full[ci])) {
+                var a = ci
+                var b = ci
+                while (a > 0 && isWordChar(full[a - 1])) a--
+                while (b < full.length - 1 && isWordChar(full[b + 1])) b++
+                word = full.substring(a, b + 1).trim('\'', '’')
+            }
+        }
+        if (state == State.PLAYING) pauseNow()
+        setSelectMode(false)
+        Prefs.sp(this).edit()
+            .putString("pendingWord", word)
+            .putBoolean("pendingAdd", true)
+            .apply()
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            )
+        } catch (e: Exception) {
+            try {
+                (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("word", word))
+            } catch (e2: Exception) {
+            }
+            toast("Open the Screen Reader app and tap \"Add a word\" (the word was copied)")
+        }
     }
 
     // ---------------------------------------------------------------- OCR (images, scanned pages)
@@ -957,6 +1258,7 @@ class ReaderService : AccessibilityService() {
             toast("Download the OCR data first (Screen Reader app > Images and scans)")
             return
         }
+        setSelectMode(false)
         stopSpeech()
         currentId = null
         queue.clear()
@@ -1190,9 +1492,42 @@ class ReaderService : AccessibilityService() {
     private class HighlightView(ctx: Context) : View(ctx) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private var rects: List<RectF> = emptyList()
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val hintText = Paint(Paint.ANTI_ALIAS_FLAG)
+        var selectMode = false
+        var onTap: ((Float, Float) -> Unit)? = null
+        var onLong: ((Float, Float) -> Unit)? = null
+
+        private val detector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                onTap?.invoke(e.rawX, e.rawY)
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                onLong?.invoke(e.rawX, e.rawY)
+            }
+        })
 
         init {
             paint.color = 0x66FFD54F.toInt()
+            val d = ctx.resources.displayMetrics.density
+            edge.style = Paint.Style.STROKE
+            edge.strokeWidth = 4 * d
+            edge.color = 0xFF8AB4F8.toInt()
+            hintBg.color = 0xEE202124.toInt()
+            hintText.color = 0xFFE8EAED.toInt()
+            hintText.textSize = 15 * d
+            hintText.textAlign = Paint.Align.CENTER
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!selectMode) return false
+            detector.onTouchEvent(event)
+            return true
         }
 
         fun setRects(r: List<RectF>) {
@@ -1203,6 +1538,17 @@ class ReaderService : AccessibilityService() {
         override fun onDraw(canvas: Canvas) {
             val loc = IntArray(2)
             getLocationOnScreen(loc)
+            if (selectMode) {
+                val d = resources.displayMetrics.density
+                canvas.drawRect(2 * d, 2 * d, width - 2 * d, height - 2 * d, edge)
+                val msg = "Tap a sentence to read from it  ·  long-press a word to add a pronunciation"
+                val w = hintText.measureText(msg) + 36 * d
+                val top = 14 * d
+                canvas.drawRoundRect(
+                    (width - w) / 2f, top, (width + w) / 2f, top + 40 * d, 20 * d, 20 * d, hintBg
+                )
+                canvas.drawText(msg, width / 2f, top + 26 * d, hintText)
+            }
             for (r in rects) {
                 canvas.drawRoundRect(
                     r.left - loc[0] - 3f, r.top - loc[1] - 2f,
@@ -1227,6 +1573,9 @@ class ReaderService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
+        hv.onTap = { x, y -> onTapAt(x, y) }
+        hv.onLong = { x, y -> onLongPressAt(x, y) }
+        highlightLp = lp
         try {
             wm.addView(hv, lp)
             highlightView = hv

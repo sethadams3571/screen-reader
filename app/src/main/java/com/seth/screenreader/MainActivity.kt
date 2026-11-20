@@ -1,6 +1,7 @@
 package com.seth.screenreader
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -64,7 +65,8 @@ class MainActivity : Activity() {
         col.addView(
             label(
                 "Open any app, then use the floating bar: ▶/⏸ play and pause, ⏮ ⏭ previous and " +
-                    "next sentence, ↻ read this screen from the start, ■ stop. Drag the ⋮⋮ handle to move it.",
+                    "next sentence, ↻ read this screen from the start, ■ stop. Drag the ⋮⋮ handle to move it. " +
+                    "Tap = tap a sentence to read from there. Zz = sleep timer.",
                 14f
             )
         )
@@ -101,6 +103,14 @@ class MainActivity : Activity() {
         hlSwitch.setOnCheckedChangeListener { _, v -> Prefs.setHighlight(this, v) }
         hlSwitch.setPadding(0, px(6), 0, px(6))
         col.addView(hlSwitch)
+
+        val junkSwitch = Switch(this)
+        junkSwitch.text = "Skip menus, buttons and toolbars"
+        junkSwitch.setTextColor(0xFFE8EAED.toInt())
+        junkSwitch.isChecked = Prefs.skipJunk(this)
+        junkSwitch.setOnCheckedChangeListener { _, v -> Prefs.setSkipJunk(this, v) }
+        junkSwitch.setPadding(0, px(6), 0, px(6))
+        col.addView(junkSwitch)
 
         val rateLabel = label("", 16f)
         val rateNow = Prefs.rate(this)
@@ -144,6 +154,32 @@ class MainActivity : Activity() {
         ocrButton = button("") { onOcrButton() }
         col.addView(ocrButton)
         refreshOcr()
+
+        col.addView(label("Pronunciation", 22f))
+        col.addView(
+            label(
+                "Fix words the voice gets wrong. Enter the word and how it should sound. For the natural " +
+                    "Arabic voice, type the word with full diacritics. You can also turn on Tap on the " +
+                    "floating bar and long-press a word on screen to add it here.",
+                14f
+            )
+        )
+        pronList = LinearLayout(this)
+        pronList.orientation = LinearLayout.VERTICAL
+        col.addView(pronList)
+        col.addView(button("Add a word") { showPronDialog(null, "", "", "") })
+        val pronRow = LinearLayout(this)
+        pronRow.orientation = LinearLayout.HORIZONTAL
+        pronRow.addView(
+            button("Export list") { exportPron() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        pronRow.addView(
+            button("Import list") { importPron() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        col.addView(pronRow)
+        refreshPron()
 
         col.addView(label("Translation", 22f))
         col.addView(
@@ -265,6 +301,143 @@ class MainActivity : Activity() {
         }
         status.setTextColor(if (on) 0xFF81C995.toInt() else 0xFFF6AD55.toInt())
         ReaderService.instance?.checkEngineChange()
+        val sp = Prefs.sp(this)
+        if (sp.getBoolean("pendingAdd", false)) {
+            val w = sp.getString("pendingWord", "") ?: ""
+            sp.edit().putBoolean("pendingAdd", false).remove("pendingWord").apply()
+            showPronDialog(null, w, "", "")
+        }
+    }
+
+    // ---------------------------------------------------------------- pronunciation
+
+    private lateinit var pronList: LinearLayout
+    private val reqExport = 41
+    private val reqImport = 42
+
+    private fun langName(l: String) = when (l) {
+        "ar" -> "Arabic"
+        "en" -> "English"
+        else -> "any language"
+    }
+
+    private fun refreshPron() {
+        pronList.removeAllViews()
+        val rules = Pron.all(this)
+        if (rules.isEmpty()) {
+            pronList.addView(label("No words yet.", 14f))
+            return
+        }
+        for (r in rules) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = android.view.Gravity.CENTER_VERTICAL
+            val tv = TextView(this)
+            tv.text = r.word + "  →  " + r.sound + "   (" + langName(r.lang) + ")"
+            tv.textSize = 15f
+            tv.setTextColor(0xFFE8EAED.toInt())
+            tv.setPadding(0, px(10), px(8), px(10))
+            tv.setOnClickListener { showPronDialog(r, r.word, r.sound, r.lang) }
+            row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val del = Button(this)
+            del.text = "✕"
+            del.contentDescription = "Delete this word"
+            del.setOnClickListener {
+                Pron.save(this, Pron.all(this).filter { it !== r })
+                refreshPron()
+            }
+            row.addView(del)
+            pronList.addView(row)
+        }
+    }
+
+    private fun showPronDialog(existing: Pron.Rule?, word0: String, sound0: String, lang0: String) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(px(20), px(10), px(20), px(0))
+        val wordEt = EditText(this)
+        wordEt.hint = "Word as written on screen"
+        wordEt.setText(word0)
+        val soundEt = EditText(this)
+        soundEt.hint = "How it should sound"
+        soundEt.setText(sound0)
+        val langSp = Spinner(this)
+        val langs = listOf("", "en", "ar")
+        langSp.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Any language", "English sentences only", "Arabic sentences only")
+        )
+        langSp.setSelection(langs.indexOf(lang0).coerceAtLeast(0))
+        box.addView(wordEt)
+        box.addView(soundEt)
+        box.addView(langSp)
+        box.addView(button("Test how it sounds") {
+            val say = soundEt.text.toString().trim()
+            if (say.isNotEmpty()) test(TextUtil.langOf(say), false, say, false)
+        })
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Add a word" else "Edit word")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val w = wordEt.text.toString().trim()
+                val s = soundEt.text.toString().trim()
+                if (w.isNotEmpty() && s.isNotEmpty()) {
+                    val l = langs[langSp.selectedItemPosition]
+                    val list = Pron.all(this)
+                        .filter { it !== existing && !(it.word.equals(w, true) && it.lang == l) }
+                        .toMutableList()
+                    list.add(Pron.Rule(l, w, s))
+                    Pron.save(this, list)
+                    refreshPron()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun exportPron() {
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "text/plain"
+        i.putExtra(Intent.EXTRA_TITLE, "pronunciation.txt")
+        startActivityForResult(i, reqExport)
+    }
+
+    private fun importPron() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        startActivityForResult(i, reqImport)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK) return
+        try {
+            if (requestCode == reqExport) {
+                contentResolver.openOutputStream(uri)?.use {
+                    it.write(Pron.serialize(Pron.all(this)).toByteArray(Charsets.UTF_8))
+                }
+                android.widget.Toast.makeText(this, "Exported", android.widget.Toast.LENGTH_SHORT).show()
+            } else if (requestCode == reqImport) {
+                val text = contentResolver.openInputStream(uri)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
+                val incoming = Pron.parse(text)
+                val merged = Pron.all(this).toMutableList()
+                for (r in incoming) {
+                    merged.removeAll { it.word.equals(r.word, true) && it.lang == r.lang }
+                    merged.add(r)
+                }
+                Pron.save(this, merged)
+                refreshPron()
+                android.widget.Toast.makeText(
+                    this, "Imported ${incoming.size} words", android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(this, "Failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onDestroy() {
@@ -424,8 +597,9 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun test(lang: String, forceSystem: Boolean) {
-        val sample = if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
+    private fun test(lang: String, forceSystem: Boolean, text: String? = null, rules: Boolean = true) {
+        val base = text ?: if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
+        val sample = if (rules) Pron.apply(this, base, lang) else base
         if (!forceSystem && Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))) {
             Thread {
                 val a = neuralEngine.synth(lang, sample, Prefs.rate(this))

@@ -28,6 +28,10 @@ object Prefs {
     fun deeplKey(c: Context): String? = sp(c).getString("deeplKey", null)
     fun setDeeplKey(c: Context, v: String?) = sp(c).edit().putString("deeplKey", v).apply()
 
+    /** Skip menus, buttons and toolbars when reading a screen. */
+    fun skipJunk(c: Context) = sp(c).getBoolean("skipJunk", true)
+    fun setSkipJunk(c: Context, v: Boolean) = sp(c).edit().putBoolean("skipJunk", v).apply()
+
     fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
     fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
 
