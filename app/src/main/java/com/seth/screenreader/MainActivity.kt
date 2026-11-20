@@ -118,46 +118,60 @@ class MainActivity : Activity() {
         })
         col.addView(seek)
 
-        col.addView(label("Natural offline voices", 20f))
+        col.addView(label("Voices", 22f))
         col.addView(
             label(
-                "More human-sounding than the system voice, work without internet, and pause and " +
-                    "resume at the exact spot. Download once over Wi-Fi.",
+                "Download a natural voice once (over Wi-Fi, about 70 MB each). It then works " +
+                    "offline and is used automatically.",
                 14f
             )
         )
+        for (d in NeuralVoices.all) addVoiceRow(col, d)
+
+        // Everything about the built-in system voices lives in this collapsed section.
+        val adv = LinearLayout(this)
+        adv.orientation = LinearLayout.VERTICAL
+        adv.visibility = View.GONE
+        val advButton = button("Advanced: system voices  ▾") {}
+        advButton.setOnClickListener {
+            val open = adv.visibility == View.GONE
+            adv.visibility = if (open) View.VISIBLE else View.GONE
+            advButton.text = if (open) "Advanced: system voices  ▴" else "Advanced: system voices  ▾"
+        }
+        col.addView(advButton)
+        col.addView(adv)
+
         val neuralSwitch = Switch(this)
         neuralSwitch.text = "Use natural voices when downloaded"
         neuralSwitch.setTextColor(0xFFE8EAED.toInt())
         neuralSwitch.isChecked = Prefs.neural(this)
         neuralSwitch.setOnCheckedChangeListener { _, v -> Prefs.setNeural(this, v) }
-        neuralSwitch.setPadding(0, px(6), 0, px(6))
-        col.addView(neuralSwitch)
-        for (d in NeuralVoices.all) addVoiceRow(col, d)
+        neuralSwitch.setPadding(0, px(10), 0, px(6))
+        adv.addView(neuralSwitch)
 
-        col.addView(label("System voices (used when no natural voice is installed)", 20f))
-        col.addView(label("English voice"))
+        adv.addView(label("System voices are used when a natural voice isn't installed.", 14f))
+        adv.addView(label("English system voice"))
         enSpinner = Spinner(this)
-        col.addView(enSpinner)
-        col.addView(button("Test English voice") { test("en") })
+        adv.addView(enSpinner)
+        adv.addView(button("Test English system voice") { test("en", true) })
 
-        col.addView(label("Arabic voice"))
+        adv.addView(label("Arabic system voice"))
         arSpinner = Spinner(this)
-        col.addView(arSpinner)
+        adv.addView(arSpinner)
         arHint = label("", 13f)
         arHint.setTextColor(0xFFF6AD55.toInt())
         arHint.visibility = View.GONE
-        col.addView(arHint)
-        col.addView(button("Test Arabic voice") { test("ar") })
+        adv.addView(arHint)
+        adv.addView(button("Test Arabic system voice") { test("ar", true) })
 
-        col.addView(
+        adv.addView(
             label(
-                "Voices come from the system voice engine. For the most natural sound, set Google " +
-                    "Speech Services as the engine and download its English and Arabic voices.",
+                "System voices come from the phone's voice engine. Google Speech Services usually " +
+                    "sounds best.",
                 14f
             )
         )
-        col.addView(button("Voice engine settings") {
+        adv.addView(button("Voice engine settings") {
             try {
                 startActivity(Intent("com.android.settings.TTS_SETTINGS"))
             } catch (e: Exception) {
@@ -235,20 +249,29 @@ class MainActivity : Activity() {
     private val voiceButton = HashMap<String, Button>()
 
     private fun addVoiceRow(col: LinearLayout, d: NeuralVoices.Def) {
-        val st = label("", 15f)
+        col.addView(label(if (d.lang == "ar") "Arabic" else "English", 18f))
+        val st = label("", 14f)
+        st.setPadding(0, 0, 0, px(4))
         voiceStatus[d.lang] = st
         col.addView(st)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
         val btn = button("") { onVoiceButton(d) }
         voiceButton[d.lang] = btn
-        col.addView(btn)
+        val testBtn = button("Test") { test(d.lang, false) }
+        row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f))
+        row.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        col.addView(row)
         refreshVoice(d)
     }
 
     private fun refreshVoice(d: NeuralVoices.Def) {
         val inst = NeuralVoices.installed(this, d)
-        voiceStatus[d.lang]?.text = d.label + (if (inst) "   ✓ installed" else "   (about ${d.sizeMb} MB)")
+        voiceStatus[d.lang]?.text =
+            if (inst) "✓ Natural voice installed (${d.label})"
+            else "Not downloaded yet (about ${d.sizeMb} MB). Using the system voice for now."
         val btn = voiceButton[d.lang] ?: return
-        btn.text = if (inst) "Remove " + d.label else "Download " + d.label
+        btn.text = if (inst) "Remove voice" else "Download natural voice"
         btn.isEnabled = true
     }
 
@@ -265,14 +288,14 @@ class MainActivity : Activity() {
             val err = NeuralVoices.download(this, d) { p -> runOnUiThread { btn.text = "Downloading… $p%" } }
             runOnUiThread {
                 refreshVoice(d)
-                if (err != null) voiceStatus[d.lang]?.text = d.label + "   ✗ " + err
+                if (err != null) voiceStatus[d.lang]?.text = "✗ " + err
             }
         }.start()
     }
 
-    private fun test(lang: String) {
+    private fun test(lang: String, forceSystem: Boolean) {
         val sample = if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
-        if (Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))) {
+        if (!forceSystem && Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))) {
             Thread {
                 val a = neuralEngine.synth(lang, sample, Prefs.rate(this))
                 if (a != null) {
