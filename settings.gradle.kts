@@ -10,6 +10,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // The OCR library (Tesseract4Android) is published on JitPack.
+        maven("https://jitpack.io") {
+            content {
+                includeGroup("cz.adaptech.tesseract4android")
+                includeGroup("com.github.adaptech-cz")
+            }
+        }
     }
 }
 rootProject.name = "screen-reader"

@@ -44,7 +44,7 @@ android {
 }
 
 // The build workflow passes the newest published OCR library version with -PtessVersion.
-val tessVersion = (project.findProperty("tessVersion") as String?) ?: "4.8.1"
+val tessVersion = (project.findProperty("tessVersion") as String?) ?: "4.7.0"
 
 dependencies {
     // Speech library, downloaded by the build workflow into app/libs.

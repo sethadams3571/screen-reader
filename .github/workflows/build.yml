@@ -48,18 +48,8 @@ jobs:
             if [ "$code" != "200" ]; then echo "::warning::Voice link not found: $u"; fi
           done
 
-      - name: Find the newest OCR library version
-        id: tess
-        run: |
-          curl -fsSL "https://repo1.maven.org/maven2/cz/adaptech/tesseract4android/tesseract4android/maven-metadata.xml" -o meta.xml
-          cat meta.xml
-          V=$(grep -oP '(?<=<release>)[^<]+' meta.xml || true)
-          if [ -z "$V" ]; then V=$(grep -oP '(?<=<version>)[^<]+' meta.xml | tail -1); fi
-          echo "OCR library version: $V"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-
       - name: Build debug APK
-        run: gradle --no-daemon assembleDebug -PtessVersion=${{ steps.tess.outputs.version }}
+        run: gradle --no-daemon assembleDebug
 
       - uses: actions/upload-artifact@v4
         with:
