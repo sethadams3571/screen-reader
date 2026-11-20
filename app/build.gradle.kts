@@ -43,11 +43,14 @@ android {
     }
 }
 
+// The build workflow passes the newest published OCR library version with -PtessVersion.
+val tessVersion = (project.findProperty("tessVersion") as String?) ?: "4.8.1"
+
 dependencies {
     // Speech library, downloaded by the build workflow into app/libs.
     implementation(files("libs/sherpa-onnx.aar"))
     // Unpacks the voice downloads (tar.bz2).
     implementation("org.apache.commons:commons-compress:1.26.2")
     // Reads text from screenshots (OCR) for images and scanned pages.
-    implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
+    implementation("cz.adaptech.tesseract4android:tesseract4android:$tessVersion")
 }
