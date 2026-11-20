@@ -336,8 +336,14 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun scrollOnce() {
+        if (!scrollForward()) {
+            // Nothing can scroll down here (a single image, a one-page view, or the end).
+            scrollPending = false
+            noNew = 2
+            if (waiting) finish()
+            return
+        }
         scrollPending = true
-        scrollForward()
         handler.removeCallbacks(captureRunnable)
         captureScheduled = true
         handler.postDelayed(captureRunnable, 900)
@@ -347,11 +353,15 @@ class ReaderService : AccessibilityService() {
         val root = rootInActiveWindow
         if (root != null) {
             val target = findScrollable(root)
-            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+            // Vertical scrolling only, so image viewers and pagers (which scroll sideways)
+            // are never flipped to the next picture.
+            if (target != null &&
+                target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id)
+            ) {
                 return true
             }
         }
-        return swipeUp()
+        return false
     }
 
     private fun findScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -360,7 +370,7 @@ class ReaderService : AccessibilityService() {
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 40) return
             if (n.isScrollable && n.isVisibleToUser &&
-                n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+                n.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id }
             ) {
                 val r = Rect()
                 n.getBoundsInScreen(r)
@@ -642,6 +652,11 @@ class ReaderService : AccessibilityService() {
 
     private fun finish() {
         val empty = queue.isEmpty()
+        // Nothing to read as text (for example a picture or screenshot): read it with OCR instead.
+        if (empty && !ocrMode && Build.VERSION.SDK_INT >= 30 && OcrData.installed(this)) {
+            startOcr()
+            return
+        }
         stopAll()
         toast(if (empty) "Nothing readable found. Try the OCR button for images." else "Finished reading")
     }
