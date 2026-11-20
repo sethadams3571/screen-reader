@@ -2,8 +2,22 @@ package com.seth.screenreader
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.view.Display
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
@@ -35,6 +49,13 @@ class ReaderService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: ReaderService? = null
+
+        private const val ACTION_PLAY_PAUSE = "com.seth.screenreader.PLAY_PAUSE"
+        private const val ACTION_NEXT = "com.seth.screenreader.NEXT"
+        private const val ACTION_PREV = "com.seth.screenreader.PREV"
+        private const val ACTION_STOP = "com.seth.screenreader.STOP"
+        private const val CHANNEL_ID = "reader_controls"
+        private const val NOTIF_ID = 4711
     }
 
     private enum class State { IDLE, PLAYING, PAUSED }
@@ -74,6 +95,24 @@ class ReaderService : AccessibilityService() {
     private var highlightView: HighlightView? = null
     private val wsRegex = Regex("\\s+")
 
+    private var ocrMode = false
+    private var ocrBusy = false
+    private val ocr by lazy { OcrEngine(applicationContext) }
+    private val ocrExec: ExecutorService = Executors.newSingleThreadExecutor()
+
+    private var session: MediaSession? = null
+    private var mediaReceiverRegistered = false
+    private val mediaReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            when (i?.action) {
+                ACTION_PLAY_PAUSE -> togglePlay()
+                ACTION_NEXT -> jump(1)
+                ACTION_PREV -> jump(-1)
+                ACTION_STOP -> stopAll()
+            }
+        }
+    }
+
     private var captureScheduled = false
     private val captureRunnable = Runnable {
         captureScheduled = false
@@ -96,6 +135,7 @@ class ReaderService : AccessibilityService() {
         initTts()
         Prefs.sp(this).registerOnSharedPreferenceChangeListener(prefListener)
         addHighlight()
+        setupMedia()
         showOverlay()
     }
 
@@ -111,6 +151,9 @@ class ReaderService : AccessibilityService() {
         stopSpeech()
         synthExec.shutdownNow()
         neural.release()
+        ocrExec.shutdownNow()
+        ocr.release()
+        teardownMedia()
         tts?.shutdown()
         tts = null
         super.onDestroy()
@@ -196,6 +239,10 @@ class ReaderService : AccessibilityService() {
 
     private fun doCapture() {
         if (state == State.IDLE) return
+        if (ocrMode) {
+            runOcr { added -> onCaptured(added) }
+            return
+        }
         val root = rootInActiveWindow
         val rootPkg = root?.packageName?.toString()
         if (root == null || rootPkg == null || rootPkg == packageName ||
@@ -571,6 +618,7 @@ class ReaderService : AccessibilityService() {
         scrollPending = false
         lastPkg = null
         arabicWarned = false
+        ocrMode = false
         handler.removeCallbacks(captureRunnable)
         captureScheduled = false
         state = State.PLAYING
@@ -581,6 +629,7 @@ class ReaderService : AccessibilityService() {
 
     fun stopAll() {
         state = State.IDLE
+        ocrMode = false
         currentId = null
         waiting = false
         scrollPending = false
@@ -594,7 +643,7 @@ class ReaderService : AccessibilityService() {
     private fun finish() {
         val empty = queue.isEmpty()
         stopAll()
-        toast(if (empty) "Nothing readable found on this screen" else "Finished reading")
+        toast(if (empty) "Nothing readable found. Try the OCR button for images." else "Finished reading")
     }
 
     private fun jump(delta: Int) {
@@ -619,6 +668,7 @@ class ReaderService : AccessibilityService() {
 
     private fun updateButton() {
         playBtn?.text = if (state == State.PLAYING) "⏸" else "▶"
+        updateMedia()
     }
 
     private fun showOverlay() {
@@ -663,7 +713,8 @@ class ReaderService : AccessibilityService() {
         val next = button("⏭", "Next sentence", 22f) { jump(1) }
         val again = button("↻", "Read this screen from the start", 24f) { startFresh() }
         val stop = button("■", "Stop", 22f) { stopAll() }
-        val extras = listOf(prev, next, again, stop)
+        val ocrBtn = button("OCR", "Read this screen from a picture of it (for images)", 14f) { startOcr() }
+        val extras = listOf(prev, next, again, ocrBtn, stop)
         val toggle = button("−", "Shrink or expand the bar", 26f) { }
         toggle.setOnClickListener {
             val shrink = prev.visibility == View.VISIBLE
@@ -676,6 +727,7 @@ class ReaderService : AccessibilityService() {
         row.addView(play)
         row.addView(next)
         row.addView(again)
+        row.addView(ocrBtn)
         row.addView(stop)
         row.addView(toggle)
         if (Prefs.sp(this).getBoolean("barMini", false)) {
@@ -748,6 +800,244 @@ class ReaderService : AccessibilityService() {
         }
         overlay = null
         playBtn = null
+    }
+
+    // ---------------------------------------------------------------- OCR (images, scanned pages)
+
+    fun startOcr() {
+        if (Build.VERSION.SDK_INT < 30) {
+            toast("OCR needs Android 11 or newer")
+            return
+        }
+        if (!OcrData.installed(this)) {
+            toast("Download the OCR data first (Screen Reader app > Images and scans)")
+            return
+        }
+        stopSpeech()
+        currentId = null
+        queue.clear()
+        seen.clear()
+        idx = 0
+        baseOffset = 0
+        curOffset = 0
+        noNew = 0
+        scrollPending = false
+        arabicWarned = false
+        handler.removeCallbacks(captureRunnable)
+        captureScheduled = false
+        ocrMode = true
+        state = State.PLAYING
+        waiting = true
+        updateButton()
+        toast("Reading the screen…")
+        doCapture()
+    }
+
+    private fun runOcr(cb: (Int) -> Unit) {
+        if (ocrBusy || Build.VERSION.SDK_INT < 30) return
+        ocrBusy = true
+        // Hide our own bar and highlight so they are not part of the picture.
+        overlay?.visibility = View.INVISIBLE
+        highlightView?.setRects(emptyList())
+        handler.postDelayed({
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    ocrExec,
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                            var bmp: Bitmap? = null
+                            try {
+                                val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                                bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                                hw?.recycle()
+                            } catch (e: Exception) {
+                            }
+                            try {
+                                result.hardwareBuffer.close()
+                            } catch (e: Exception) {
+                            }
+                            handler.post { overlay?.visibility = View.VISIBLE }
+                            val text = if (bmp != null) ocr.recognize(bmp) else ""
+                            handler.post {
+                                ocrBusy = false
+                                cb(appendText(text))
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            handler.post {
+                                overlay?.visibility = View.VISIBLE
+                                ocrBusy = false
+                                toast("Could not capture the screen")
+                                cb(0)
+                            }
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                overlay?.visibility = View.VISIBLE
+                ocrBusy = false
+                cb(0)
+            }
+        }, 150)
+    }
+
+    private fun appendText(text: String): Int {
+        var added = 0
+        for (para in text.split(Regex("\\n\\s*\\n"))) {
+            val flat = para.replace('\n', ' ')
+            for (s in TextUtil.splitSentences(flat)) {
+                val key = TextUtil.key(s)
+                if (key.length < 3 || !seen.add(key)) continue
+                queue.add(Sentence(s, TextUtil.langOf(s)))
+                added++
+            }
+        }
+        return added
+    }
+
+    // ---------------------------------------------------------------- lock-screen / notification controls
+
+    private fun setupMedia() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Reading controls", NotificationManager.IMPORTANCE_LOW)
+            )
+            val s = MediaSession(this, "ScreenReader")
+            s.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    if (state != State.PLAYING) togglePlay()
+                }
+
+                override fun onPause() {
+                    if (state == State.PLAYING) togglePlay()
+                }
+
+                override fun onSkipToNext() {
+                    jump(1)
+                }
+
+                override fun onSkipToPrevious() {
+                    jump(-1)
+                }
+
+                override fun onStop() {
+                    stopAll()
+                }
+            })
+            session = s
+            val filter = IntentFilter()
+            filter.addAction(ACTION_PLAY_PAUSE)
+            filter.addAction(ACTION_NEXT)
+            filter.addAction(ACTION_PREV)
+            filter.addAction(ACTION_STOP)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(mediaReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(mediaReceiver, filter)
+            }
+            mediaReceiverRegistered = true
+        } catch (e: Exception) {
+            session = null
+        }
+    }
+
+    private fun teardownMedia() {
+        try {
+            getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
+        } catch (e: Exception) {
+        }
+        if (mediaReceiverRegistered) {
+            try {
+                unregisterReceiver(mediaReceiver)
+            } catch (e: Exception) {
+            }
+            mediaReceiverRegistered = false
+        }
+        try {
+            session?.release()
+        } catch (e: Exception) {
+        }
+        session = null
+    }
+
+    private fun pending(action: String): PendingIntent =
+        PendingIntent.getBroadcast(
+            this, action.hashCode(), Intent(action).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+    private fun updateMedia() {
+        val s = session ?: return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (state == State.IDLE) {
+                s.isActive = false
+                nm.cancel(NOTIF_ID)
+                return
+            }
+            val playing = state == State.PLAYING
+            s.isActive = true
+            s.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP
+                    )
+                    .setState(
+                        if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                        PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                        if (playing) 1f else 0f
+                    )
+                    .build()
+            )
+            s.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, "Reading aloud")
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, "Screen Reader")
+                    .build()
+            )
+            val prevA = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                "Previous", pending(ACTION_PREV)
+            ).build()
+            val playA = Notification.Action.Builder(
+                Icon.createWithResource(
+                    this,
+                    if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                ),
+                if (playing) "Pause" else "Play", pending(ACTION_PLAY_PAUSE)
+            ).build()
+            val nextA = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_next),
+                "Next", pending(ACTION_NEXT)
+            ).build()
+            val stopA = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "Stop", pending(ACTION_STOP)
+            ).build()
+            val n = Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Screen Reader")
+                .setContentText(if (playing) "Reading aloud" else "Paused")
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOnlyAlertOnce(true)
+                .addAction(prevA)
+                .addAction(playA)
+                .addAction(nextA)
+                .addAction(stopA)
+                .setStyle(
+                    Notification.MediaStyle()
+                        .setMediaSession(s.sessionToken)
+                        .setShowActionsInCompactView(0, 1, 2)
+                )
+                .build()
+            nm.notify(NOTIF_ID, n)
+        } catch (e: Exception) {
+        }
     }
 
     // ---------------------------------------------------------------- highlight

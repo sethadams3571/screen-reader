@@ -128,6 +128,20 @@ class MainActivity : Activity() {
         )
         for (d in NeuralVoices.all) addVoiceRow(col, d)
 
+        col.addView(label("Images and scans (OCR)", 22f))
+        col.addView(
+            label(
+                "For pages that are pictures or scanned PDFs. Download the reading data once " +
+                    "(about 6 MB), then tap OCR on the floating bar.",
+                14f
+            )
+        )
+        ocrStatus = label("", 14f)
+        col.addView(ocrStatus)
+        ocrButton = button("") { onOcrButton() }
+        col.addView(ocrButton)
+        refreshOcr()
+
         // Everything about the built-in system voices lives in this collapsed section.
         val adv = LinearLayout(this)
         adv.orientation = LinearLayout.VERTICAL
@@ -182,6 +196,14 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         scroll.addView(col)
         setContentView(scroll)
+
+        // Android 13+ needs permission to show the lock-screen / notification controls.
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
 
         tts = TextToSpeech(this) { ok -> if (ok == TextToSpeech.SUCCESS) runOnUiThread { populateVoices() } }
     }
@@ -242,6 +264,35 @@ class MainActivity : Activity() {
 
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
+    }
+
+    private lateinit var ocrStatus: TextView
+    private lateinit var ocrButton: Button
+
+    private fun refreshOcr() {
+        val inst = OcrData.installed(this)
+        ocrStatus.text =
+            if (inst) "✓ OCR data installed (English and Arabic)"
+            else "Not downloaded yet (about 6 MB)."
+        ocrButton.text = if (inst) "Remove OCR data" else "Download OCR data"
+        ocrButton.isEnabled = true
+    }
+
+    private fun onOcrButton() {
+        if (OcrData.installed(this)) {
+            OcrData.delete(this)
+            refreshOcr()
+            return
+        }
+        ocrButton.isEnabled = false
+        ocrButton.text = "Downloading… 0%"
+        Thread {
+            val err = OcrData.download(this) { p -> runOnUiThread { ocrButton.text = "Downloading… $p%" } }
+            runOnUiThread {
+                refreshOcr()
+                if (err != null) ocrStatus.text = "✗ " + err
+            }
+        }.start()
     }
 
     private val neuralEngine by lazy { NeuralEngine(applicationContext) }
