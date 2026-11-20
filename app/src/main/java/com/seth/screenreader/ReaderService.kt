@@ -1024,7 +1024,7 @@ class ReaderService : AccessibilityService() {
         Prefs.setShowOverlay(this, false)
         try {
             val n = Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setSmallIcon(R.drawable.ic_speaker)
                 .setContentTitle("Screen Reader bar hidden")
                 .setContentText("Tap “Show bar” to bring it back")
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -1585,7 +1585,7 @@ class ReaderService : AccessibilityService() {
                 "Stop", pending(ACTION_STOP)
             ).build()
             val n = Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setSmallIcon(R.drawable.ic_speaker)
                 .setContentTitle("Screen Reader")
                 .setContentText(if (playing) "Reading aloud" else "Paused")
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
