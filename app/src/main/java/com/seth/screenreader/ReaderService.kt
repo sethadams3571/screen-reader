@@ -868,7 +868,7 @@ class ReaderService : AccessibilityService() {
         val dm = resources.displayMetrics
         val dp = dm.density
         // Narrow screens (portrait): make the buttons slimmer so the whole bar fits.
-        val btnW = Math.min(54 * dp, (dm.widthPixels - 90 * dp) / 11f).toInt()
+        val btnW = Math.min(54 * dp, (dm.widthPixels - 110 * dp) / 11f).toInt()
 
         fun button(label: String, desc: String, size: Float, onClick: () -> Unit): TextView {
             val tv = TextView(this)
@@ -904,6 +904,7 @@ class ReaderService : AccessibilityService() {
         bg.setStroke((1 * dp).toInt(), 0xFF5F6368.toInt())
         row.background = bg
         row.elevation = 8 * dp
+        row.setPadding(0, 0, (10 * dp).toInt(), 0)
         val prev = button("⏮", "Previous sentence", 22f) { jump(-1) }
         val next = button("⏭", "Next sentence", 22f) { jump(1) }
         val again = button("↻", "Read this screen from the start", 24f) { startFresh() }
@@ -987,7 +988,7 @@ class ReaderService : AccessibilityService() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val maxX = (dm.widthPixels - row.width).coerceAtLeast(0)
+                    val maxX = (dm.widthPixels - row.width - (10 * dp).toInt()).coerceAtLeast(0)
                     lp.x = (startX + (ev.rawX - downX).toInt()).coerceIn(0, maxX)
                     lp.y = startY + (ev.rawY - downY).toInt()
                     try {
@@ -1122,7 +1123,7 @@ class ReaderService : AccessibilityService() {
         val w = if (row.width > 0) row.width else (300 * dp).toInt()
         val loc = IntArray(2)
         row.getLocationOnScreen(loc)
-        val maxX = (dm.widthPixels - w).coerceAtLeast(0)
+        val maxX = (dm.widthPixels - w - (10 * dp).toInt()).coerceAtLeast(0)
         if (lp.x > maxX || lp.x < 0) {
             lp.x = lp.x.coerceIn(0, maxX)
             try {
