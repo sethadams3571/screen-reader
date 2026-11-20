@@ -53,4 +53,6 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.26.2")
     // Reads text from screenshots (OCR) for images and scanned pages.
     implementation("cz.adaptech.tesseract4android:tesseract4android:$tessVersion")
+    // Offline Arabic <-> English translation.
+    implementation("com.google.mlkit:translate:17.0.3")
 }

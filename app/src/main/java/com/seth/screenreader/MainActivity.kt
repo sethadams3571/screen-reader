@@ -6,6 +6,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.text.Editable
+import android.text.TextWatcher
+import android.widget.EditText
 import android.speech.tts.Voice
 import android.view.View
 import android.widget.AdapterView
@@ -142,6 +145,50 @@ class MainActivity : Activity() {
         col.addView(ocrButton)
         refreshOcr()
 
+        col.addView(label("Translation", 22f))
+        col.addView(
+            label(
+                "Reads each sentence, then its translation: Arabic to English and English to Arabic. " +
+                    "You can also switch it on with the Tr button on the floating bar.",
+                14f
+            )
+        )
+        val trSwitch = Switch(this)
+        trSwitch.text = "Translate while reading"
+        trSwitch.setTextColor(0xFFE8EAED.toInt())
+        trSwitch.isChecked = Prefs.translate(this)
+        trSwitch.setOnCheckedChangeListener { _, v -> Prefs.setTranslate(this, v) }
+        trSwitch.setPadding(0, px(8), 0, px(6))
+        col.addView(trSwitch)
+        trStatus = label("", 14f)
+        col.addView(trStatus)
+        trButton = button("Download translation data") { onTranslateDownload() }
+        col.addView(trButton)
+        col.addView(
+            label(
+                "Optional: a DeepL API key gives better quality. Leave it empty to use the offline translation.",
+                14f
+            )
+        )
+        val keyEdit = EditText(this)
+        keyEdit.hint = "DeepL API key (optional)"
+        keyEdit.setTextColor(0xFFE8EAED.toInt())
+        keyEdit.setHintTextColor(0xFF9AA0A6.toInt())
+        keyEdit.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        keyEdit.setText(Prefs.deeplKey(this) ?: "")
+        keyEdit.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val v = s?.toString()?.trim()
+                Prefs.setDeeplKey(this@MainActivity, if (v.isNullOrEmpty()) null else v)
+            }
+
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        col.addView(keyEdit)
+        refreshTranslate()
+
         // Everything about the built-in system voices lives in this collapsed section.
         val adv = LinearLayout(this)
         adv.orientation = LinearLayout.VERTICAL
@@ -264,6 +311,39 @@ class MainActivity : Activity() {
 
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
+    }
+
+    private lateinit var trStatus: TextView
+    private lateinit var trButton: Button
+
+    private fun refreshTranslate() {
+        Thread {
+            val ok = TranslateEngine.modelsReady()
+            runOnUiThread {
+                trStatus.text =
+                    if (ok) "✓ Offline translation data installed"
+                    else "Offline translation data not downloaded yet (about 60 MB)."
+                trButton.text = if (ok) "Download again" else "Download translation data"
+                trButton.isEnabled = true
+            }
+        }.start()
+    }
+
+    private fun onTranslateDownload() {
+        trButton.isEnabled = false
+        trButton.text = "Downloading… this can take a minute"
+        Thread {
+            val err = TranslateEngine.downloadModels()
+            runOnUiThread {
+                if (err != null) {
+                    trStatus.text = "✗ $err"
+                    trButton.isEnabled = true
+                    trButton.text = "Download translation data"
+                } else {
+                    refreshTranslate()
+                }
+            }
+        }.start()
     }
 
     private lateinit var ocrStatus: TextView

@@ -153,6 +153,7 @@ class ReaderService : AccessibilityService() {
         neural.release()
         ocrExec.shutdownNow()
         ocr.release()
+        trExec.shutdownNow()
         teardownMedia()
         tts?.shutdown()
         tts = null
@@ -259,6 +260,7 @@ class ReaderService : AccessibilityService() {
 
     private fun newContext() {
         currentId = null
+        resetPhase()
         if (state == State.PLAYING) stopSpeech()
         queue.clear()
         seen.clear()
@@ -435,7 +437,13 @@ class ReaderService : AccessibilityService() {
             return
         }
         waiting = false
-        val s = queue[idx]
+        val orig = queue[idx]
+        if (phase == 0 && translateOn()) {
+            // Start translating this sentence and the next one while the original is read.
+            requestTranslation(orig)
+            queue.getOrNull(idx + 1)?.let { requestTranslation(it) }
+        }
+        val s = if (phase == 1) (transSentence ?: orig) else orig
         if (useNeural(s.lang)) {
             baseOffset = 0
             curOffset = 0
@@ -453,6 +461,8 @@ class ReaderService : AccessibilityService() {
                 arabicWarned = true
                 toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
             }
+            phase = 0
+            transSentence = null
             idx++
             baseOffset = 0
             handler.post { speakNext() }
@@ -474,6 +484,18 @@ class ReaderService : AccessibilityService() {
 
     private fun onUtteranceDone(id: String?) {
         if (state != State.PLAYING || id == null || id != currentId) return
+        if (phase == 0 && translateOn() && idx < queue.size) {
+            beginTranslationPhase()
+            return
+        }
+        advance()
+    }
+
+    /** Move on to the next sentence of the page. */
+    private fun advance() {
+        phase = 0
+        transSentence = null
+        trWait = null
         idx++
         baseOffset = 0
         curOffset = 0
@@ -481,6 +503,96 @@ class ReaderService : AccessibilityService() {
             queue.subList(0, 200).clear()
             idx -= 200
         }
+        speakNext()
+    }
+
+    // ---------------------------------------------------------------- translation
+
+    // phase 0 = reading the original sentence, phase 1 = reading its translation
+    private var phase = 0
+    private var transSentence: Sentence? = null
+    private var trWait: String? = null
+    private var trWarned = false
+    private val trCache = LinkedHashMap<String, String>()
+    private val trInflight = HashSet<String>()
+    private val trExec: ExecutorService = Executors.newSingleThreadExecutor()
+
+    private fun translateOn() = Prefs.translate(this)
+    private fun targetLang(src: String) = if (src == "ar") "en" else "ar"
+    private fun trKey(s: Sentence) = s.lang + "|" + s.text
+
+    private fun resetPhase() {
+        phase = 0
+        transSentence = null
+        trWait = null
+    }
+
+    private fun curSentence(): Sentence? =
+        if (phase == 1) transSentence ?: queue.getOrNull(idx) else queue.getOrNull(idx)
+
+    private fun requestTranslation(s: Sentence) {
+        val key = trKey(s)
+        if (trCache.containsKey(key) || trInflight.contains(key)) return
+        trInflight.add(key)
+        trExec.execute {
+            val t = try {
+                TranslateEngine.translate(applicationContext, s.text, s.lang)
+            } catch (e: Throwable) {
+                null
+            }
+            handler.post {
+                trInflight.remove(key)
+                val clean = t?.trim() ?: ""
+                trCache[key] = clean
+                while (trCache.size > 60) {
+                    val iter = trCache.keys.iterator()
+                    iter.next()
+                    iter.remove()
+                }
+                if (clean.isEmpty() && !trWarned) {
+                    trWarned = true
+                    toast("Translation unavailable. Download the translation data in the app.")
+                }
+                val tl = targetLang(s.lang)
+                if (clean.isNotEmpty() && useNeural(tl)) ensureSynth(Sentence(clean, tl), Prefs.rate(this))
+                onTranslationReady(key)
+            }
+        }
+    }
+
+    private fun beginTranslationPhase() {
+        val s = queue[idx]
+        val key = trKey(s)
+        baseOffset = 0
+        curOffset = 0
+        val cached = trCache[key]
+        when {
+            cached == null -> {
+                phase = 1
+                transSentence = null
+                trWait = key
+                requestTranslation(s)
+            }
+            cached.isEmpty() -> advance()
+            else -> {
+                phase = 1
+                transSentence = Sentence(cached, targetLang(s.lang))
+                speakNext()
+            }
+        }
+    }
+
+    private fun onTranslationReady(key: String) {
+        if (trWait != key || state != State.PLAYING) return
+        if (!trCache.containsKey(key)) return
+        trWait = null
+        val s = queue.getOrNull(idx) ?: return
+        val t = trCache[key]
+        if (t.isNullOrEmpty()) {
+            advance()
+            return
+        }
+        transSentence = Sentence(t, targetLang(s.lang))
         speakNext()
     }
 
@@ -504,7 +616,8 @@ class ReaderService : AccessibilityService() {
             return
         }
         currentId = null
-        if (idx < queue.size && curOffset in 1 until queue[idx].text.length) baseOffset = curOffset
+        val cur = curSentence()
+        if (cur != null && curOffset in 1 until cur.text.length) baseOffset = curOffset
         stopSpeech()
         updateButton()
     }
@@ -513,6 +626,11 @@ class ReaderService : AccessibilityService() {
         if (state != State.PAUSED) return
         state = State.PLAYING
         updateButton()
+        val waitKey = trWait
+        if (waitKey != null) {
+            onTranslationReady(waitKey)
+            return
+        }
         if (neuralMode && currentId != null) {
             resumeNeural()
             return
@@ -578,7 +696,7 @@ class ReaderService : AccessibilityService() {
             waitingKey = null
             neuralMode = false
             Prefs.sp(this).edit().putBoolean("neuralFailed", true).apply()
-            val s = queue.getOrNull(idx) ?: return
+            val s = curSentence() ?: return
             toast("Natural voice failed, using the system voice")
             speakSystemOnly(s)
         }
@@ -629,6 +747,7 @@ class ReaderService : AccessibilityService() {
         lastPkg = null
         arabicWarned = false
         ocrMode = false
+        resetPhase()
         handler.removeCallbacks(captureRunnable)
         captureScheduled = false
         state = State.PLAYING
@@ -640,6 +759,7 @@ class ReaderService : AccessibilityService() {
     fun stopAll() {
         state = State.IDLE
         ocrMode = false
+        resetPhase()
         currentId = null
         waiting = false
         scrollPending = false
@@ -668,6 +788,7 @@ class ReaderService : AccessibilityService() {
         curOffset = 0
         currentId = null
         stopSpeech()
+        resetPhase()
         if (state == State.PLAYING) {
             speakNext()
         } else {
@@ -729,7 +850,14 @@ class ReaderService : AccessibilityService() {
         val again = button("↻", "Read this screen from the start", 24f) { startFresh() }
         val stop = button("■", "Stop", 22f) { stopAll() }
         val ocrBtn = button("OCR", "Read this screen from a picture of it (for images)", 14f) { startOcr() }
-        val extras = listOf(prev, next, again, ocrBtn, stop)
+        val trBtn = button(if (Prefs.translate(this)) "Tr ✓" else "Tr", "Translate: read the original, then its translation", 14f) {}
+        trBtn.setOnClickListener {
+            val on = !Prefs.translate(this)
+            Prefs.setTranslate(this, on)
+            trBtn.text = if (on) "Tr ✓" else "Tr"
+            toast(if (on) "Translation on: original, then translation" else "Translation off")
+        }
+        val extras = listOf(prev, next, again, ocrBtn, trBtn, stop)
         val toggle = button("−", "Shrink or expand the bar", 26f) { }
         toggle.setOnClickListener {
             val shrink = prev.visibility == View.VISIBLE
@@ -743,6 +871,7 @@ class ReaderService : AccessibilityService() {
         row.addView(next)
         row.addView(again)
         row.addView(ocrBtn)
+        row.addView(trBtn)
         row.addView(stop)
         row.addView(toggle)
         if (Prefs.sp(this).getBoolean("barMini", false)) {
@@ -841,6 +970,7 @@ class ReaderService : AccessibilityService() {
         handler.removeCallbacks(captureRunnable)
         captureScheduled = false
         ocrMode = true
+        resetPhase()
         state = State.PLAYING
         waiting = true
         updateButton()

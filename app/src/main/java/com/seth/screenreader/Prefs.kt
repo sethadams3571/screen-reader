@@ -20,6 +20,14 @@ object Prefs {
     fun neural(c: Context) = sp(c).getBoolean("neural", true)
     fun setNeural(c: Context, v: Boolean) = sp(c).edit().putBoolean("neural", v).apply()
 
+    /** Read each sentence, then its translation (Arabic to English, English to Arabic). */
+    fun translate(c: Context) = sp(c).getBoolean("translate", false)
+    fun setTranslate(c: Context, v: Boolean) = sp(c).edit().putBoolean("translate", v).apply()
+
+    /** Optional DeepL API key for higher-quality translation. */
+    fun deeplKey(c: Context): String? = sp(c).getString("deeplKey", null)
+    fun setDeeplKey(c: Context, v: String?) = sp(c).edit().putString("deeplKey", v).apply()
+
     fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
     fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
 
