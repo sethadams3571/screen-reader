@@ -74,6 +74,15 @@ class MainActivity : Activity() {
         col.addView(button("1. Open Accessibility settings") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
+        col.addView(button("Turn the reader off completely") {
+            val svc = ReaderService.instance
+            if (svc != null) {
+                svc.shutDown()
+                status.postDelayed({ onResume() }, 800)
+            } else {
+                android.widget.Toast.makeText(this, "The reader is already off", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        })
         col.addView(button("If the switch is greyed out: allow restricted settings") {
             startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
@@ -111,6 +120,14 @@ class MainActivity : Activity() {
         junkSwitch.setOnCheckedChangeListener { _, v -> Prefs.setSkipJunk(this, v) }
         junkSwitch.setPadding(0, px(6), 0, px(6))
         col.addView(junkSwitch)
+
+        val dodgeSwitch = Switch(this)
+        dodgeSwitch.text = "Move the bar off the sentence being read"
+        dodgeSwitch.setTextColor(0xFFE8EAED.toInt())
+        dodgeSwitch.isChecked = Prefs.dodgeHighlight(this)
+        dodgeSwitch.setOnCheckedChangeListener { _, v -> Prefs.setDodgeHighlight(this, v) }
+        dodgeSwitch.setPadding(0, px(6), 0, px(6))
+        col.addView(dodgeSwitch)
 
         val rateLabel = label("", 16f)
         val rateNow = Prefs.rate(this)

@@ -32,6 +32,10 @@ object Prefs {
     fun skipJunk(c: Context) = sp(c).getBoolean("skipJunk", true)
     fun setSkipJunk(c: Context, v: Boolean) = sp(c).edit().putBoolean("skipJunk", v).apply()
 
+    /** Move the floating bar off the sentence being read. */
+    fun dodgeHighlight(c: Context) = sp(c).getBoolean("dodgeHighlight", true)
+    fun setDodgeHighlight(c: Context, v: Boolean) = sp(c).edit().putBoolean("dodgeHighlight", v).apply()
+
     fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
     fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
 

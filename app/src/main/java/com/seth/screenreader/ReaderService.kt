@@ -58,6 +58,8 @@ class ReaderService : AccessibilityService() {
         private const val ACTION_NEXT = "com.seth.screenreader.NEXT"
         private const val ACTION_PREV = "com.seth.screenreader.PREV"
         private const val ACTION_STOP = "com.seth.screenreader.STOP"
+        private const val ACTION_SHOW = "com.seth.screenreader.SHOW_BAR"
+        private const val HIDDEN_NOTIF_ID = 4712
         private const val CHANNEL_ID = "reader_controls"
         private const val NOTIF_ID = 4711
     }
@@ -113,6 +115,7 @@ class ReaderService : AccessibilityService() {
                 ACTION_NEXT -> jump(1)
                 ACTION_PREV -> jump(-1)
                 ACTION_STOP -> stopAll()
+                ACTION_SHOW -> Prefs.setShowOverlay(this@ReaderService, true)
             }
         }
     }
@@ -126,7 +129,14 @@ class ReaderService : AccessibilityService() {
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "showOverlay") {
-            handler.post { if (Prefs.showOverlay(this)) showOverlay() else hideOverlay() }
+            handler.post {
+                if (Prefs.showOverlay(this)) {
+                    showOverlay()
+                    cancelHiddenNotice()
+                } else {
+                    hideOverlay()
+                }
+            }
         }
     }
 
@@ -158,6 +168,7 @@ class ReaderService : AccessibilityService() {
         ocrExec.shutdownNow()
         ocr.release()
         trExec.shutdownNow()
+        cancelHiddenNotice()
         teardownMedia()
         tts?.shutdown()
         tts = null
@@ -223,7 +234,7 @@ class ReaderService : AccessibilityService() {
         if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
         when (e.eventType) {
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                highlightView?.setRects(emptyList())
+                setHl(emptyList())
                 scheduleCapture(600, true)
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> scheduleCapture(700, true)
@@ -812,7 +823,7 @@ class ReaderService : AccessibilityService() {
         captureScheduled = false
         stopSpeech()
         updateButton()
-        highlightView?.setRects(emptyList())
+        setHl(emptyList())
     }
 
     private fun finish() {
@@ -912,6 +923,7 @@ class ReaderService : AccessibilityService() {
         val sleepBtn = button("Zz", "Sleep timer: pause reading after 15, 30 or 60 minutes", 14f) {}
         sleepBtn.setOnClickListener { cycleSleep() }
         sleepBtnRef = sleepBtn
+        val closeBtn = button("✕", "Hide the bar and stop reading", 20f) { hideBar() }
         val extras = listOf(prev, next, again, ocrBtn, trBtn, tapBtn, sleepBtn, stop)
         val toggle = button("−", "Shrink or expand the bar", 26f) { }
         toggle.setOnClickListener {
@@ -931,6 +943,7 @@ class ReaderService : AccessibilityService() {
         row.addView(sleepBtn)
         row.addView(stop)
         row.addView(toggle)
+        row.addView(closeBtn)
         if (Prefs.sp(this).getBoolean("barMini", false)) {
             for (v in extras) v.visibility = View.GONE
             toggle.text = "+"
@@ -997,6 +1010,52 @@ class ReaderService : AccessibilityService() {
         }
     }
 
+    /** The ✕ button: stop reading, hide the bar, and leave a notification to bring it back. */
+    private fun hideBar() {
+        stopAll()
+        setSelectMode(false)
+        Prefs.setShowOverlay(this, false)
+        try {
+            val n = Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Screen Reader bar hidden")
+                .setContentText("Tap “Show bar” to bring it back")
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOnlyAlertOnce(true)
+                .addAction(
+                    Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_play),
+                        "Show bar", pending(ACTION_SHOW)
+                    ).build()
+                )
+                .build()
+            getSystemService(NotificationManager::class.java).notify(HIDDEN_NOTIF_ID, n)
+        } catch (e: Exception) {
+        }
+        toast("Bar hidden. Use the notification or the app to bring it back.")
+    }
+
+    private fun cancelHiddenNotice() {
+        try {
+            getSystemService(NotificationManager::class.java).cancel(HIDDEN_NOTIF_ID)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Fully switches the accessibility service off (turn it on again in Accessibility settings). */
+    fun shutDown() {
+        handler.post {
+            stopAll()
+            setSelectMode(false)
+            cancelHiddenNotice()
+            toast("Reader turned off")
+            try {
+                disableSelf()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
     private fun hideOverlay() {
         val v = overlay ?: return
         try {
@@ -1035,19 +1094,62 @@ class ReaderService : AccessibilityService() {
         return -1
     }
 
-    /** Lifts the bar above the on-screen keyboard, and puts it back where it was when the keyboard closes. */
+    private var lastRects: List<RectF> = emptyList()
+
+    private fun setHl(r: List<RectF>) {
+        highlightView?.setRects(r)
+        lastRects = r
+        scheduleDodge()
+    }
+
+    /**
+     * Keeps the bar out of the way: above the on-screen keyboard, and (if enabled) off the sentence
+     * being read. With nothing in the way it goes back to the spot the user chose.
+     */
     private fun dodgeKeyboard() {
         val row = overlay ?: return
         val lp = barLp ?: return
-        val dp = resources.displayMetrics.density
+        val dm = resources.displayMetrics
+        val dp = dm.density
         val kb = keyboardTop()
         val h = if (row.height > 0) row.height else (60 * dp).toInt()
+        val w = if (row.width > 0) row.width else (300 * dp).toInt()
         val loc = IntArray(2)
         row.getLocationOnScreen(loc)
-        val offset = loc[1] - lp.y   // difference between screen position and layout position
+        val offY = loc[1] - lp.y
+        val margin = (8 * dp).toInt()
+        val rects = if (Prefs.dodgeHighlight(this) && state != State.IDLE) lastRects else emptyList()
+
+        fun hitsText(screenTop: Int): Boolean {
+            val l = loc[0].toFloat()
+            val r = l + w
+            val t = screenTop.toFloat()
+            val b = t + h
+            for (q in rects) {
+                if (r > q.left - margin && l < q.right + margin && b > q.top - margin && t < q.bottom + margin) return true
+            }
+            return false
+        }
+
+        fun ok(y: Int): Boolean {
+            val top = y + offY
+            if (top < 0 || top + h > dm.heightPixels) return false
+            if (kb > 0 && top + h + margin > kb) return false
+            return !hitsText(top)
+        }
+
         var target = userBarY
-        if (kb > 0 && userBarY + offset + h + 6 * dp > kb) {
-            target = (kb - h - offset - (10 * dp).toInt()).coerceAtLeast(0)
+        if (!ok(userBarY)) {
+            val cands = ArrayList<Int>()
+            for (q in rects) {
+                cands.add(q.top.toInt() - h - margin - offY)
+                cands.add(q.bottom.toInt() + margin - offY)
+            }
+            if (kb > 0) cands.add(kb - h - margin - offY)
+            val good = cands.filter { ok(it) }.minByOrNull { Math.abs(it - userBarY) }
+            target = good ?: if (kb > 0 && userBarY + offY + h + margin > kb) {
+                (kb - h - margin - offY).coerceAtLeast(0)
+            } else userBarY
         }
         if (lp.y != target) {
             lp.y = target
@@ -1285,7 +1387,7 @@ class ReaderService : AccessibilityService() {
         ocrBusy = true
         // Hide our own bar and highlight so they are not part of the picture.
         overlay?.visibility = View.INVISIBLE
-        highlightView?.setRects(emptyList())
+        setHl(emptyList())
         handler.postDelayed({
             try {
                 takeScreenshot(
@@ -1380,6 +1482,7 @@ class ReaderService : AccessibilityService() {
             filter.addAction(ACTION_NEXT)
             filter.addAction(ACTION_PREV)
             filter.addAction(ACTION_STOP)
+            filter.addAction(ACTION_SHOW)
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(mediaReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
@@ -1596,15 +1699,15 @@ class ReaderService : AccessibilityService() {
     private fun updateHighlight() {
         val hv = highlightView ?: return
         if (!Prefs.highlight(this) || state == State.IDLE || idx >= queue.size) {
-            hv.setRects(emptyList())
+            setHl(emptyList())
             return
         }
         val root = rootInActiveWindow
         if (root == null || root.packageName?.toString() == packageName) {
-            hv.setRects(emptyList())
+            setHl(emptyList())
             return
         }
-        hv.setRects(locate(root, queue[idx].text))
+        setHl(locate(root, queue[idx].text))
     }
 
     private fun findTextNode(n: AccessibilityNodeInfo?, sentence: String, depth: Int): AccessibilityNodeInfo? {
