@@ -16,6 +16,10 @@ object Prefs {
     fun highlight(c: Context) = sp(c).getBoolean("highlight", true)
     fun setHighlight(c: Context, v: Boolean) = sp(c).edit().putBoolean("highlight", v).apply()
 
+    /** Use the downloaded natural offline voices when they are installed. */
+    fun neural(c: Context) = sp(c).getBoolean("neural", true)
+    fun setNeural(c: Context, v: Boolean) = sp(c).edit().putBoolean("neural", v).apply()
+
     fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
     fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
 

@@ -118,6 +118,24 @@ class MainActivity : Activity() {
         })
         col.addView(seek)
 
+        col.addView(label("Natural offline voices", 20f))
+        col.addView(
+            label(
+                "More human-sounding than the system voice, work without internet, and pause and " +
+                    "resume at the exact spot. Download once over Wi-Fi.",
+                14f
+            )
+        )
+        val neuralSwitch = Switch(this)
+        neuralSwitch.text = "Use natural voices when downloaded"
+        neuralSwitch.setTextColor(0xFFE8EAED.toInt())
+        neuralSwitch.isChecked = Prefs.neural(this)
+        neuralSwitch.setOnCheckedChangeListener { _, v -> Prefs.setNeural(this, v) }
+        neuralSwitch.setPadding(0, px(6), 0, px(6))
+        col.addView(neuralSwitch)
+        for (d in NeuralVoices.all) addVoiceRow(col, d)
+
+        col.addView(label("System voices (used when no natural voice is installed)", 20f))
         col.addView(label("English voice"))
         enSpinner = Spinner(this)
         col.addView(enSpinner)
@@ -167,6 +185,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        neuralEngine.release()
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
@@ -211,7 +230,59 @@ class MainActivity : Activity() {
         }
     }
 
+    private val neuralEngine by lazy { NeuralEngine(applicationContext) }
+    private val voiceStatus = HashMap<String, TextView>()
+    private val voiceButton = HashMap<String, Button>()
+
+    private fun addVoiceRow(col: LinearLayout, d: NeuralVoices.Def) {
+        val st = label("", 15f)
+        voiceStatus[d.lang] = st
+        col.addView(st)
+        val btn = button("") { onVoiceButton(d) }
+        voiceButton[d.lang] = btn
+        col.addView(btn)
+        refreshVoice(d)
+    }
+
+    private fun refreshVoice(d: NeuralVoices.Def) {
+        val inst = NeuralVoices.installed(this, d)
+        voiceStatus[d.lang]?.text = d.label + (if (inst) "   ✓ installed" else "   (about ${d.sizeMb} MB)")
+        val btn = voiceButton[d.lang] ?: return
+        btn.text = if (inst) "Remove " + d.label else "Download " + d.label
+        btn.isEnabled = true
+    }
+
+    private fun onVoiceButton(d: NeuralVoices.Def) {
+        if (NeuralVoices.installed(this, d)) {
+            NeuralVoices.delete(this, d)
+            refreshVoice(d)
+            return
+        }
+        val btn = voiceButton[d.lang] ?: return
+        btn.isEnabled = false
+        btn.text = "Downloading… 0%"
+        Thread {
+            val err = NeuralVoices.download(this, d) { p -> runOnUiThread { btn.text = "Downloading… $p%" } }
+            runOnUiThread {
+                refreshVoice(d)
+                if (err != null) voiceStatus[d.lang]?.text = d.label + "   ✗ " + err
+            }
+        }.start()
+    }
+
     private fun test(lang: String) {
+        val sample = if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
+        if (Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))) {
+            Thread {
+                val a = neuralEngine.synth(lang, sample, Prefs.rate(this))
+                if (a != null) {
+                    neuralEngine.play(a.samples, a.rate) {}
+                } else {
+                    runOnUiThread { voiceStatus[lang]?.text = "Could not start the natural voice" }
+                }
+            }.start()
+            return
+        }
         val t = tts ?: return
         val name = Prefs.voice(this, lang)
         val voice = try {
@@ -225,7 +296,6 @@ class MainActivity : Activity() {
             t.setLanguage(if (lang == "ar") Locale("ar") else Locale.US)
         }
         t.setSpeechRate(Prefs.rate(this))
-        val sample = if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
         t.speak(sample, TextToSpeech.QUEUE_FLUSH, null, "test")
     }
 }

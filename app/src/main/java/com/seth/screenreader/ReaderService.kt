@@ -27,6 +27,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class ReaderService : AccessibilityService() {
 
@@ -106,7 +108,9 @@ class ReaderService : AccessibilityService() {
         }
         hideOverlay()
         removeHighlight()
-        tts?.stop()
+        stopSpeech()
+        synthExec.shutdownNow()
+        neural.release()
         tts?.shutdown()
         tts = null
         super.onDestroy()
@@ -134,7 +138,7 @@ class ReaderService : AccessibilityService() {
     fun checkEngineChange() {
         handler.post {
             if (currentEngineSetting() != engine) {
-                tts?.stop()
+                stopSpeech()
                 tts?.shutdown()
                 initTts()
             }
@@ -208,7 +212,7 @@ class ReaderService : AccessibilityService() {
 
     private fun newContext() {
         currentId = null
-        if (state == State.PLAYING) tts?.stop()
+        if (state == State.PLAYING) stopSpeech()
         queue.clear()
         seen.clear()
         idx = 0
@@ -375,6 +379,18 @@ class ReaderService : AccessibilityService() {
         }
         waiting = false
         val s = queue[idx]
+        if (useNeural(s.lang)) {
+            baseOffset = 0
+            curOffset = 0
+            gen++
+            currentId = "u$gen"
+            neuralMode = true
+            speakNeural(s)
+            updateHighlight()
+            if (idx == queue.size - 1) maybeAutoScroll()
+            return
+        }
+        neuralMode = false
         if (!applyVoice(s.lang)) {
             if (s.lang == "ar" && !arabicWarned) {
                 arabicWarned = true
@@ -424,9 +440,15 @@ class ReaderService : AccessibilityService() {
     private fun pauseNow() {
         if (state != State.PLAYING) return
         state = State.PAUSED
+        if (neuralMode) {
+            // Natural voices pause the audio itself, so resume continues from the exact spot.
+            neural.pause()
+            updateButton()
+            return
+        }
         currentId = null
         if (idx < queue.size && curOffset in 1 until queue[idx].text.length) baseOffset = curOffset
-        tts?.stop()
+        stopSpeech()
         updateButton()
     }
 
@@ -434,11 +456,111 @@ class ReaderService : AccessibilityService() {
         if (state != State.PAUSED) return
         state = State.PLAYING
         updateButton()
+        if (neuralMode && currentId != null) {
+            resumeNeural()
+            return
+        }
         speakNext()
     }
 
-    fun startFresh() {
+    // ---------------------------------------------------------------- natural (offline) voices
+
+    private val neural by lazy { NeuralEngine(applicationContext) }
+    private val synthExec: ExecutorService = Executors.newSingleThreadExecutor()
+    private val neuralCache = LinkedHashMap<String, NeuralEngine.Audio>()
+    private val inflight = HashSet<String>()
+    private var waitingKey: String? = null
+    private var neuralMode = false
+
+    private fun stopSpeech() {
         tts?.stop()
+        waitingKey = null
+        neuralMode = false
+        neural.stop()
+    }
+
+    private fun useNeural(lang: String): Boolean =
+        Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))
+
+    private fun keyFor(s: Sentence, speed: Float) = "${s.lang}|$speed|${s.text}"
+
+    private fun ensureSynth(s: Sentence, speed: Float) {
+        val key = keyFor(s, speed)
+        if (neuralCache.containsKey(key) || inflight.contains(key)) return
+        inflight.add(key)
+        synthExec.execute {
+            val audio = neural.synth(s.lang, s.text, speed)
+            handler.post {
+                inflight.remove(key)
+                if (audio != null) {
+                    neuralCache[key] = audio
+                    while (neuralCache.size > 8) {
+                        val iter = neuralCache.keys.iterator()
+                        iter.next()
+                        iter.remove()
+                    }
+                }
+                onSynthReady(key)
+            }
+        }
+    }
+
+    private fun speakNeural(s: Sentence) {
+        val speed = Prefs.rate(this)
+        val key = keyFor(s, speed)
+        waitingKey = key
+        if (neuralCache.containsKey(key)) startPlayback(key) else ensureSynth(s, speed)
+    }
+
+    private fun onSynthReady(key: String) {
+        if (waitingKey != key || state != State.PLAYING) return
+        if (neuralCache.containsKey(key)) {
+            startPlayback(key)
+        } else {
+            // Synthesis failed: read this sentence with the system voice instead.
+            waitingKey = null
+            neuralMode = false
+            Prefs.sp(this).edit().putBoolean("neuralFailed", true).apply()
+            val s = queue.getOrNull(idx) ?: return
+            toast("Natural voice failed, using the system voice")
+            speakSystemOnly(s)
+        }
+    }
+
+    private fun speakSystemOnly(s: Sentence) {
+        if (!applyVoice(s.lang)) {
+            idx++
+            handler.post { speakNext() }
+            return
+        }
+        gen++
+        val id = "u$gen"
+        currentId = id
+        tts?.setSpeechRate(Prefs.rate(this))
+        tts?.speak(s.text, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+
+    private fun startPlayback(key: String) {
+        val audio = neuralCache[key] ?: return
+        waitingKey = null
+        val id = currentId ?: return
+        neural.play(audio.samples, audio.rate) { handler.post { onUtteranceDone(id) } }
+        // Prepare the next sentence while this one plays, so there is no gap.
+        val next = queue.getOrNull(idx + 1)
+        if (next != null && useNeural(next.lang)) ensureSynth(next, Prefs.rate(this))
+    }
+
+    private fun resumeNeural() {
+        val key = waitingKey
+        if (key != null) {
+            if (neuralCache.containsKey(key)) startPlayback(key)
+        } else {
+            neural.resume()
+        }
+    }
+
+    fun startFresh() {
+        stopSpeech()
         currentId = null
         queue.clear()
         seen.clear()
@@ -464,7 +586,7 @@ class ReaderService : AccessibilityService() {
         scrollPending = false
         handler.removeCallbacks(captureRunnable)
         captureScheduled = false
-        tts?.stop()
+        stopSpeech()
         updateButton()
         highlightView?.setRects(emptyList())
     }
@@ -480,9 +602,9 @@ class ReaderService : AccessibilityService() {
         idx = (idx + delta).coerceIn(0, queue.size)
         baseOffset = 0
         curOffset = 0
+        currentId = null
+        stopSpeech()
         if (state == State.PLAYING) {
-            currentId = null
-            tts?.stop()
             speakNext()
         } else {
             updateHighlight()

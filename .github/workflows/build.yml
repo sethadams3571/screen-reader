@@ -26,6 +26,28 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Download the speech library (newest sherpa-onnx AAR)
+        run: |
+          mkdir -p app/libs
+          NAME=$(curl -fsSL "https://huggingface.co/api/models/csukuangfj/sherpa-onnx-libs/tree/main/android/aar" | python3 -c "
+          import sys, json, re
+          files = [f['path'] for f in json.load(sys.stdin) if re.search(r'sherpa-onnx-\d+\.\d+\.\d+\.aar$', f['path'])]
+          files.sort(key=lambda p: tuple(int(x) for x in re.findall(r'\d+', p.split('/')[-1])))
+          print(files[-1])
+          ")
+          echo "Using $NAME"
+          curl -fsSL -o app/libs/sherpa-onnx.aar "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/$NAME"
+          ls -la app/libs
+
+      - name: Check the voice download links exist
+        run: |
+          for d in vits-piper-en_US-lessac-medium vits-piper-ar_JO-kareem-medium; do
+            u="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$d.tar.bz2"
+            code=$(curl -s -o /dev/null -w "%{http_code}" -IL "$u")
+            echo "$d -> HTTP $code"
+            if [ "$code" != "200" ]; then echo "::warning::Voice link not found: $u"; fi
+          done
+
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
 

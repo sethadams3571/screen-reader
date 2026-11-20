@@ -12,7 +12,10 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "0.1"
+        versionName = "0.2"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     // Fixed debug key so every build can be installed over the previous one.
@@ -38,4 +41,11 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    // Speech library, downloaded by the build workflow into app/libs.
+    implementation(files("libs/sherpa-onnx.aar"))
+    // Unpacks the voice downloads (tar.bz2).
+    implementation("org.apache.commons:commons-compress:1.26.2")
 }
