@@ -1,0 +1,23 @@
+package com.seth.screenreader
+
+import android.content.Context
+import android.content.SharedPreferences
+
+object Prefs {
+    fun sp(c: Context): SharedPreferences =
+        c.getSharedPreferences("reader_prefs", Context.MODE_PRIVATE)
+
+    fun autoScroll(c: Context) = sp(c).getBoolean("autoScroll", true)
+    fun setAutoScroll(c: Context, v: Boolean) = sp(c).edit().putBoolean("autoScroll", v).apply()
+
+    fun showOverlay(c: Context) = sp(c).getBoolean("showOverlay", true)
+    fun setShowOverlay(c: Context, v: Boolean) = sp(c).edit().putBoolean("showOverlay", v).apply()
+
+    fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
+    fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
+
+    /** Saved voice name for "en" or "ar", or null for automatic. */
+    fun voice(c: Context, lang: String): String? = sp(c).getString("voice_$lang", null)
+    fun setVoice(c: Context, lang: String, name: String?) =
+        sp(c).edit().putString("voice_$lang", name).apply()
+}

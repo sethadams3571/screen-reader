@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Screen Reader</string>
+    <string name="service_description">Reads the text on the screen aloud, with pause, resume and automatic scrolling. It only reads text and does not send anything off the device.</string>
+</resources>

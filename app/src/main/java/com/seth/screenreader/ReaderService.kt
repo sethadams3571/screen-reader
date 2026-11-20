@@ -1,0 +1,584 @@
+package com.seth.screenreader
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.SharedPreferences
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+
+class ReaderService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: ReaderService? = null
+    }
+
+    private enum class State { IDLE, PLAYING, PAUSED }
+
+    private class Sentence(val text: String, val lang: String)
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var engine: String? = null
+
+    private val queue = ArrayList<Sentence>()
+    private val seen = LinkedHashSet<String>()
+    private var idx = 0
+    private var state = State.IDLE
+
+    @Volatile
+    private var currentId: String? = null
+    private var gen = 0
+
+    // Resume support: how many characters of the current sentence were already spoken.
+    private var baseOffset = 0
+
+    @Volatile
+    private var curOffset = 0
+
+    private var waiting = false        // everything queued has been spoken, waiting for more text
+    private var scrollPending = false  // an auto-scroll was issued and its result not yet captured
+    private var noNew = 0              // consecutive auto-scrolls that produced no new text
+    private var lastPkg: String? = null
+    private var arabicWarned = false
+
+    private lateinit var wm: WindowManager
+    private var overlay: View? = null
+    private var playBtn: TextView? = null
+
+    private var captureScheduled = false
+    private val captureRunnable = Runnable {
+        captureScheduled = false
+        doCapture()
+    }
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "showOverlay") {
+            handler.post { if (Prefs.showOverlay(this)) showOverlay() else hideOverlay() }
+        }
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        initTts()
+        Prefs.sp(this).registerOnSharedPreferenceChangeListener(prefListener)
+        showOverlay()
+    }
+
+    override fun onDestroy() {
+        instance = null
+        handler.removeCallbacksAndMessages(null)
+        try {
+            Prefs.sp(this).unregisterOnSharedPreferenceChangeListener(prefListener)
+        } catch (e: Exception) {
+        }
+        hideOverlay()
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {}
+
+    private fun currentEngineSetting(): String? =
+        try {
+            Settings.Secure.getString(contentResolver, "tts_default_synth")
+        } catch (e: Exception) {
+            null
+        }
+
+    private fun initTts() {
+        engine = currentEngineSetting()
+        ttsReady = false
+        tts = TextToSpeech(applicationContext) { status ->
+            ttsReady = status == TextToSpeech.SUCCESS
+            if (ttsReady) tts?.setOnUtteranceProgressListener(listener)
+        }
+    }
+
+    /** Called by the settings screen so a changed system voice engine is picked up. */
+    fun checkEngineChange() {
+        handler.post {
+            if (currentEngineSetting() != engine) {
+                tts?.stop()
+                tts?.shutdown()
+                initTts()
+            }
+        }
+    }
+
+    private val listener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) {}
+
+        override fun onDone(utteranceId: String?) {
+            handler.post { onUtteranceDone(utteranceId) }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onError(utteranceId: String?) {
+            handler.post { onUtteranceDone(utteranceId) }
+        }
+
+        override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+            if (utteranceId != null && utteranceId == currentId) curOffset = baseOffset + start
+        }
+    }
+
+    // ---------------------------------------------------------------- events
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (e == null || state == State.IDLE) return
+        val pkg = e.packageName?.toString() ?: return
+        if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> scheduleCapture(600, true)
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> scheduleCapture(700, true)
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ->
+                if (state == State.PLAYING && !scrollPending && queue.size - idx <= 2) {
+                    scheduleCapture(1000, false)
+                }
+        }
+    }
+
+    private fun scheduleCapture(delayMs: Long, reset: Boolean) {
+        if (reset) {
+            handler.removeCallbacks(captureRunnable)
+            captureScheduled = true
+            handler.postDelayed(captureRunnable, delayMs)
+        } else if (!captureScheduled) {
+            captureScheduled = true
+            handler.postDelayed(captureRunnable, delayMs)
+        }
+    }
+
+    // ---------------------------------------------------------------- capturing text
+
+    private fun doCapture() {
+        if (state == State.IDLE) return
+        val root = rootInActiveWindow
+        val rootPkg = root?.packageName?.toString()
+        if (root == null || rootPkg == null || rootPkg == packageName ||
+            rootPkg.startsWith("com.android.systemui")
+        ) {
+            onCaptured(0)
+            return
+        }
+        // Switched to a different app: forget the old queue and start on the new screen.
+        if (lastPkg != null && rootPkg != lastPkg) newContext()
+        lastPkg = rootPkg
+        onCaptured(appendFrom(root))
+    }
+
+    private fun newContext() {
+        currentId = null
+        if (state == State.PLAYING) tts?.stop()
+        queue.clear()
+        seen.clear()
+        idx = 0
+        baseOffset = 0
+        curOffset = 0
+        noNew = 0
+        scrollPending = false
+        waiting = state == State.PLAYING
+    }
+
+    private fun appendFrom(root: AccessibilityNodeInfo): Int {
+        val items = ArrayList<Triple<Int, Int, String>>()
+        collect(root, items, 0)
+        items.sortWith(compareBy<Triple<Int, Int, String>>({ it.first }, { it.second }))
+        var added = 0
+        for (item in items) {
+            for (s in TextUtil.splitSentences(item.third)) {
+                val key = TextUtil.key(s)
+                if (key.isEmpty() || !seen.add(key)) continue
+                queue.add(Sentence(s, TextUtil.langOf(s)))
+                added++
+            }
+        }
+        while (seen.size > 3000) {
+            val iter = seen.iterator()
+            iter.next()
+            iter.remove()
+        }
+        return added
+    }
+
+    private fun collect(
+        n: AccessibilityNodeInfo?,
+        out: MutableList<Triple<Int, Int, String>>,
+        depth: Int
+    ) {
+        if (n == null || depth > 60 || !n.isVisibleToUser) return
+        val t = n.text?.toString()
+        if (!t.isNullOrBlank() && !n.isPassword) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            out.add(Triple(r.top, r.left, t))
+        }
+        for (i in 0 until n.childCount) collect(n.getChild(i), out, depth + 1)
+    }
+
+    private fun onCaptured(added: Int) {
+        if (scrollPending) {
+            scrollPending = false
+            if (added == 0) noNew++ else noNew = 0
+        } else if (added > 0) {
+            noNew = 0
+        }
+        if (state != State.PLAYING) return
+        if (added > 0 && waiting) {
+            waiting = false
+            speakNext()
+            return
+        }
+        if (waiting) onQueueExhausted() else maybeAutoScroll()
+    }
+
+    // ---------------------------------------------------------------- scrolling
+
+    private fun onQueueExhausted() {
+        if (scrollPending) return
+        if (Prefs.autoScroll(this) && noNew < 2) scrollOnce() else finish()
+    }
+
+    private fun maybeAutoScroll() {
+        if (state != State.PLAYING || !Prefs.autoScroll(this) || scrollPending || noNew >= 2) return
+        if (queue.size - idx > 1) return
+        scrollOnce()
+    }
+
+    private fun scrollOnce() {
+        scrollPending = true
+        scrollForward()
+        handler.removeCallbacks(captureRunnable)
+        captureScheduled = true
+        handler.postDelayed(captureRunnable, 900)
+    }
+
+    private fun scrollForward(): Boolean {
+        val root = rootInActiveWindow
+        if (root != null) {
+            val target = findScrollable(root)
+            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                return true
+            }
+        }
+        return swipeUp()
+    }
+
+    private fun findScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = 0L
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 40) return
+            if (n.isScrollable && n.isVisibleToUser &&
+                n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+            ) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                val area = r.width().toLong() * r.height().toLong()
+                if (area > bestArea) {
+                    best = n
+                    bestArea = area
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return best
+    }
+
+    private fun swipeUp(): Boolean {
+        return try {
+            val dm = resources.displayMetrics
+            val x = dm.widthPixels / 2f
+            val path = Path()
+            path.moveTo(x, dm.heightPixels * 0.75f)
+            path.lineTo(x, dm.heightPixels * 0.30f)
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 350))
+                .build()
+            dispatchGesture(g, null, null)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ---------------------------------------------------------------- speaking
+
+    private fun applyVoice(lang: String): Boolean {
+        val t = tts ?: return false
+        val wanted = Prefs.voice(this, lang)
+        val voice = if (wanted != null) {
+            try {
+                t.voices?.firstOrNull { it.name == wanted }
+            } catch (e: Exception) {
+                null
+            }
+        } else null
+        val result = if (voice != null) {
+            t.setVoice(voice)
+        } else {
+            t.setLanguage(if (lang == "ar") Locale("ar") else Locale.US)
+        }
+        return result >= 0
+    }
+
+    private fun speakNext() {
+        if (state != State.PLAYING) return
+        if (!ttsReady) {
+            toast("Voice engine is not ready yet")
+            finish()
+            return
+        }
+        if (idx >= queue.size) {
+            waiting = true
+            onQueueExhausted()
+            return
+        }
+        waiting = false
+        val s = queue[idx]
+        if (!applyVoice(s.lang)) {
+            if (s.lang == "ar" && !arabicWarned) {
+                arabicWarned = true
+                toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
+            }
+            idx++
+            baseOffset = 0
+            handler.post { speakNext() }
+            return
+        }
+        val text = if (baseOffset in 1 until s.text.length) s.text.substring(baseOffset) else {
+            baseOffset = 0
+            s.text
+        }
+        curOffset = baseOffset
+        gen++
+        val id = "u$gen"
+        currentId = id
+        tts?.setSpeechRate(Prefs.rate(this))
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        if (idx == queue.size - 1) maybeAutoScroll()
+    }
+
+    private fun onUtteranceDone(id: String?) {
+        if (state != State.PLAYING || id == null || id != currentId) return
+        idx++
+        baseOffset = 0
+        curOffset = 0
+        if (idx > 300) {
+            queue.subList(0, 200).clear()
+            idx -= 200
+        }
+        speakNext()
+    }
+
+    // ---------------------------------------------------------------- controls
+
+    fun togglePlay() {
+        when (state) {
+            State.PLAYING -> pauseNow()
+            State.PAUSED -> resumeNow()
+            State.IDLE -> startFresh()
+        }
+    }
+
+    private fun pauseNow() {
+        if (state != State.PLAYING) return
+        state = State.PAUSED
+        currentId = null
+        if (idx < queue.size && curOffset in 1 until queue[idx].text.length) baseOffset = curOffset
+        tts?.stop()
+        updateButton()
+    }
+
+    private fun resumeNow() {
+        if (state != State.PAUSED) return
+        state = State.PLAYING
+        updateButton()
+        speakNext()
+    }
+
+    fun startFresh() {
+        tts?.stop()
+        currentId = null
+        queue.clear()
+        seen.clear()
+        idx = 0
+        baseOffset = 0
+        curOffset = 0
+        noNew = 0
+        scrollPending = false
+        lastPkg = null
+        arabicWarned = false
+        handler.removeCallbacks(captureRunnable)
+        captureScheduled = false
+        state = State.PLAYING
+        waiting = true
+        updateButton()
+        doCapture()
+    }
+
+    fun stopAll() {
+        state = State.IDLE
+        currentId = null
+        waiting = false
+        scrollPending = false
+        handler.removeCallbacks(captureRunnable)
+        captureScheduled = false
+        tts?.stop()
+        updateButton()
+    }
+
+    private fun finish() {
+        val empty = queue.isEmpty()
+        stopAll()
+        toast(if (empty) "Nothing readable found on this screen" else "Finished reading")
+    }
+
+    private fun jump(delta: Int) {
+        if (queue.isEmpty()) return
+        idx = (idx + delta).coerceIn(0, queue.size)
+        baseOffset = 0
+        curOffset = 0
+        if (state == State.PLAYING) {
+            currentId = null
+            tts?.stop()
+            speakNext()
+        }
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------------------------------------------------------------- floating bar
+
+    private fun updateButton() {
+        playBtn?.text = if (state == State.PLAYING) "⏸" else "▶"
+    }
+
+    private fun showOverlay() {
+        if (overlay != null || !Prefs.showOverlay(this)) return
+        val dm = resources.displayMetrics
+        val dp = dm.density
+
+        fun button(label: String, desc: String, size: Float, onClick: () -> Unit): TextView {
+            val tv = TextView(this)
+            tv.text = label
+            tv.textSize = size
+            tv.setTextColor(0xFFE8EAED.toInt())
+            tv.gravity = Gravity.CENTER
+            tv.minWidth = (54 * dp).toInt()
+            tv.minHeight = (54 * dp).toInt()
+            tv.contentDescription = desc
+            tv.setOnClickListener { onClick() }
+            return tv
+        }
+
+        val handle = TextView(this)
+        handle.text = "⋮⋮"
+        handle.textSize = 20f
+        handle.setTextColor(0xFF9AA0A6.toInt())
+        handle.gravity = Gravity.CENTER
+        handle.setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+
+        val play = button("▶", "Play or pause", 26f) { togglePlay() }
+        play.setTextColor(0xFF8AB4F8.toInt())
+        playBtn = play
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        val bg = GradientDrawable()
+        bg.setColor(0xEE202124.toInt())
+        bg.cornerRadius = 34 * dp
+        bg.setStroke((1 * dp).toInt(), 0xFF5F6368.toInt())
+        row.background = bg
+        row.elevation = 8 * dp
+        row.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (54 * dp).toInt()))
+        row.addView(button("⏮", "Previous sentence", 22f) { jump(-1) })
+        row.addView(play)
+        row.addView(button("⏭", "Next sentence", 22f) { jump(1) })
+        row.addView(button("↻", "Read this screen from the start", 24f) { startFresh() })
+        row.addView(button("■", "Stop", 22f) { stopAll() })
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = dm.widthPixels / 2 - (170 * dp).toInt()
+        lp.y = dm.heightPixels - (150 * dp).toInt()
+
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        handle.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lp.x = startX + (ev.rawX - downX).toInt()
+                    lp.y = startY + (ev.rawY - downY).toInt()
+                    try {
+                        wm.updateViewLayout(row, lp)
+                    } catch (e: Exception) {
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+
+        try {
+            wm.addView(row, lp)
+            overlay = row
+            updateButton()
+        } catch (e: Exception) {
+            overlay = null
+        }
+    }
+
+    private fun hideOverlay() {
+        val v = overlay ?: return
+        try {
+            wm.removeView(v)
+        } catch (e: Exception) {
+        }
+        overlay = null
+        playBtn = null
+    }
+}
