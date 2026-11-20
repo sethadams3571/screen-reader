@@ -867,6 +867,8 @@ class ReaderService : AccessibilityService() {
         if (overlay != null || !Prefs.showOverlay(this)) return
         val dm = resources.displayMetrics
         val dp = dm.density
+        // Narrow screens (portrait): make the buttons slimmer so the whole bar fits.
+        val btnW = Math.min(54 * dp, (dm.widthPixels - 90 * dp) / 11f).toInt()
 
         fun button(label: String, desc: String, size: Float, onClick: () -> Unit): TextView {
             val tv = TextView(this)
@@ -874,8 +876,9 @@ class ReaderService : AccessibilityService() {
             tv.textSize = size
             tv.setTextColor(0xFFE8EAED.toInt())
             tv.gravity = Gravity.CENTER
-            tv.minWidth = (54 * dp).toInt()
+            tv.minWidth = btnW
             tv.minHeight = (54 * dp).toInt()
+            tv.setPadding(0, 0, 0, 0)
             tv.contentDescription = desc
             tv.setOnClickListener { onClick() }
             return tv
@@ -886,7 +889,7 @@ class ReaderService : AccessibilityService() {
         handle.textSize = 26f
         handle.setTextColor(0xFF9AA0A6.toInt())
         handle.gravity = Gravity.CENTER
-        handle.setPadding((22 * dp).toInt(), 0, (22 * dp).toInt(), 0)
+        handle.setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
 
         val play = button("▶", "Play or pause", 26f) { togglePlay() }
         play.setTextColor(0xFF8AB4F8.toInt())
@@ -931,6 +934,7 @@ class ReaderService : AccessibilityService() {
             for (v in extras) v.visibility = if (shrink) View.GONE else View.VISIBLE
             toggle.text = if (shrink) "+" else "−"
             Prefs.sp(this).edit().putBoolean("barMini", shrink).apply()
+            scheduleDodge()
         }
         row.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (54 * dp).toInt()))
         row.addView(prev)
@@ -983,7 +987,8 @@ class ReaderService : AccessibilityService() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    lp.x = startX + (ev.rawX - downX).toInt()
+                    val maxX = (dm.widthPixels - row.width).coerceAtLeast(0)
+                    lp.x = (startX + (ev.rawX - downX).toInt()).coerceIn(0, maxX)
                     lp.y = startY + (ev.rawY - downY).toInt()
                     try {
                         wm.updateViewLayout(row, lp)
@@ -1005,6 +1010,7 @@ class ReaderService : AccessibilityService() {
             wm.addView(row, lp)
             overlay = row
             updateButton()
+            row.post { scheduleDodge() }
         } catch (e: Exception) {
             overlay = null
         }
@@ -1116,6 +1122,14 @@ class ReaderService : AccessibilityService() {
         val w = if (row.width > 0) row.width else (300 * dp).toInt()
         val loc = IntArray(2)
         row.getLocationOnScreen(loc)
+        val maxX = (dm.widthPixels - w).coerceAtLeast(0)
+        if (lp.x > maxX || lp.x < 0) {
+            lp.x = lp.x.coerceIn(0, maxX)
+            try {
+                wm.updateViewLayout(row, lp)
+            } catch (e: Exception) {
+            }
+        }
         val offY = loc[1] - lp.y
         val margin = (8 * dp).toInt()
         val rects = if (Prefs.dodgeHighlight(this) && state != State.IDLE) lastRects else emptyList()
