@@ -501,10 +501,10 @@ class ReaderService : AccessibilityService() {
 
         val handle = TextView(this)
         handle.text = "⋮⋮"
-        handle.textSize = 20f
+        handle.textSize = 26f
         handle.setTextColor(0xFF9AA0A6.toInt())
         handle.gravity = Gravity.CENTER
-        handle.setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+        handle.setPadding((22 * dp).toInt(), 0, (22 * dp).toInt(), 0)
 
         val play = button("▶", "Play or pause", 26f) { togglePlay() }
         play.setTextColor(0xFF8AB4F8.toInt())
@@ -519,12 +519,29 @@ class ReaderService : AccessibilityService() {
         bg.setStroke((1 * dp).toInt(), 0xFF5F6368.toInt())
         row.background = bg
         row.elevation = 8 * dp
+        val prev = button("⏮", "Previous sentence", 22f) { jump(-1) }
+        val next = button("⏭", "Next sentence", 22f) { jump(1) }
+        val again = button("↻", "Read this screen from the start", 24f) { startFresh() }
+        val stop = button("■", "Stop", 22f) { stopAll() }
+        val extras = listOf(prev, next, again, stop)
+        val toggle = button("−", "Shrink or expand the bar", 26f) { }
+        toggle.setOnClickListener {
+            val shrink = prev.visibility == View.VISIBLE
+            for (v in extras) v.visibility = if (shrink) View.GONE else View.VISIBLE
+            toggle.text = if (shrink) "+" else "−"
+            Prefs.sp(this).edit().putBoolean("barMini", shrink).apply()
+        }
         row.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (54 * dp).toInt()))
-        row.addView(button("⏮", "Previous sentence", 22f) { jump(-1) })
+        row.addView(prev)
         row.addView(play)
-        row.addView(button("⏭", "Next sentence", 22f) { jump(1) })
-        row.addView(button("↻", "Read this screen from the start", 24f) { startFresh() })
-        row.addView(button("■", "Stop", 22f) { stopAll() })
+        row.addView(next)
+        row.addView(again)
+        row.addView(stop)
+        row.addView(toggle)
+        if (Prefs.sp(this).getBoolean("barMini", false)) {
+            for (v in extras) v.visibility = View.GONE
+            toggle.text = "+"
+        }
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -534,8 +551,15 @@ class ReaderService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
-        lp.x = dm.widthPixels / 2 - (170 * dp).toInt()
-        lp.y = dm.heightPixels - (150 * dp).toInt()
+        val savedX = Prefs.sp(this).getInt("barX", Int.MIN_VALUE)
+        val savedY = Prefs.sp(this).getInt("barY", Int.MIN_VALUE)
+        if (savedX == Int.MIN_VALUE || savedY == Int.MIN_VALUE) {
+            lp.x = dm.widthPixels / 2 - (170 * dp).toInt()
+            lp.y = dm.heightPixels - (150 * dp).toInt()
+        } else {
+            lp.x = savedX.coerceIn(0, dm.widthPixels - (80 * dp).toInt())
+            lp.y = savedY.coerceIn(0, dm.heightPixels - (80 * dp).toInt())
+        }
 
         var downX = 0f
         var downY = 0f
@@ -557,6 +581,10 @@ class ReaderService : AccessibilityService() {
                         wm.updateViewLayout(row, lp)
                     } catch (e: Exception) {
                     }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    Prefs.sp(this).edit().putInt("barX", lp.x).putInt("barY", lp.y).apply()
                     true
                 }
                 else -> true
