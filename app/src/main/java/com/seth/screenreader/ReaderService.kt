@@ -2,7 +2,12 @@ package com.seth.screenreader
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Bundle
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -64,10 +69,14 @@ class ReaderService : AccessibilityService() {
     private var overlay: View? = null
     private var playBtn: TextView? = null
 
+    private var highlightView: HighlightView? = null
+    private val wsRegex = Regex("\\s+")
+
     private var captureScheduled = false
     private val captureRunnable = Runnable {
         captureScheduled = false
         doCapture()
+        updateHighlight()
     }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -84,6 +93,7 @@ class ReaderService : AccessibilityService() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         initTts()
         Prefs.sp(this).registerOnSharedPreferenceChangeListener(prefListener)
+        addHighlight()
         showOverlay()
     }
 
@@ -95,6 +105,7 @@ class ReaderService : AccessibilityService() {
         } catch (e: Exception) {
         }
         hideOverlay()
+        removeHighlight()
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -154,7 +165,10 @@ class ReaderService : AccessibilityService() {
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
         when (e.eventType) {
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> scheduleCapture(600, true)
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                highlightView?.setRects(emptyList())
+                scheduleCapture(600, true)
+            }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> scheduleCapture(700, true)
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ->
                 if (state == State.PLAYING && !scrollPending && queue.size - idx <= 2) {
@@ -381,6 +395,7 @@ class ReaderService : AccessibilityService() {
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        updateHighlight()
         if (idx == queue.size - 1) maybeAutoScroll()
     }
 
@@ -451,6 +466,7 @@ class ReaderService : AccessibilityService() {
         captureScheduled = false
         tts?.stop()
         updateButton()
+        highlightView?.setRects(emptyList())
     }
 
     private fun finish() {
@@ -468,6 +484,8 @@ class ReaderService : AccessibilityService() {
             currentId = null
             tts?.stop()
             speakNext()
+        } else {
+            updateHighlight()
         }
     }
 
@@ -608,5 +626,148 @@ class ReaderService : AccessibilityService() {
         }
         overlay = null
         playBtn = null
+    }
+
+    // ---------------------------------------------------------------- highlight
+
+    private class HighlightView(ctx: Context) : View(ctx) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var rects: List<RectF> = emptyList()
+
+        init {
+            paint.color = 0x66FFD54F.toInt()
+        }
+
+        fun setRects(r: List<RectF>) {
+            rects = r
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val loc = IntArray(2)
+            getLocationOnScreen(loc)
+            for (r in rects) {
+                canvas.drawRoundRect(
+                    r.left - loc[0] - 3f, r.top - loc[1] - 2f,
+                    r.right - loc[0] + 3f, r.bottom - loc[1] + 2f,
+                    8f, 8f, paint
+                )
+            }
+        }
+    }
+
+    private fun addHighlight() {
+        if (highlightView != null) return
+        val hv = HighlightView(this)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        try {
+            wm.addView(hv, lp)
+            highlightView = hv
+        } catch (e: Exception) {
+            highlightView = null
+        }
+    }
+
+    private fun removeHighlight() {
+        val v = highlightView ?: return
+        try {
+            wm.removeView(v)
+        } catch (e: Exception) {
+        }
+        highlightView = null
+    }
+
+    private fun updateHighlight() {
+        val hv = highlightView ?: return
+        if (!Prefs.highlight(this) || state == State.IDLE || idx >= queue.size) {
+            hv.setRects(emptyList())
+            return
+        }
+        val root = rootInActiveWindow
+        if (root == null || root.packageName?.toString() == packageName) {
+            hv.setRects(emptyList())
+            return
+        }
+        hv.setRects(locate(root, queue[idx].text))
+    }
+
+    private fun findTextNode(n: AccessibilityNodeInfo?, sentence: String, depth: Int): AccessibilityNodeInfo? {
+        if (n == null || depth > 60 || !n.isVisibleToUser) return null
+        var best: AccessibilityNodeInfo? = null
+        val t = n.text?.toString()
+        if (t != null && t.replace(wsRegex, " ").contains(sentence)) best = n
+        for (i in 0 until n.childCount) {
+            val c = findTextNode(n.getChild(i), sentence, depth + 1)
+            if (c != null) {
+                val cLen = c.text?.length ?: Int.MAX_VALUE
+                val bLen = best?.text?.length ?: Int.MAX_VALUE
+                if (best == null || cLen < bLen) best = c
+            }
+        }
+        return best
+    }
+
+    private fun locate(root: AccessibilityNodeInfo, sentence: String): List<RectF> {
+        val node = findTextNode(root, sentence, 0) ?: return emptyList()
+        val full = node.text?.toString() ?: return emptyList()
+        val start = full.indexOf(sentence)
+        if (start >= 0) {
+            val rects = charRects(node, start, sentence.length)
+            if (rects.isNotEmpty()) return rects
+        }
+        val b = Rect()
+        node.getBoundsInScreen(b)
+        return listOf(RectF(b))
+    }
+
+    private fun charRects(node: AccessibilityNodeInfo, start: Int, len: Int): List<RectF> {
+        try {
+            val args = Bundle()
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, start)
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, len)
+            if (!node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)) {
+                return emptyList()
+            }
+            val arr = node.extras.getParcelableArray(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY)
+                ?: return emptyList()
+            val rects = ArrayList<RectF>()
+            for (p in arr) {
+                val r = p as? RectF
+                if (r != null && !r.isEmpty) rects.add(r)
+            }
+            return mergeLines(rects)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+    }
+
+    /** Merge per-character boxes into one box per line of text. */
+    private fun mergeLines(rects: List<RectF>): List<RectF> {
+        val out = ArrayList<RectF>()
+        var cur: RectF? = null
+        for (r in rects) {
+            val c = cur
+            if (c == null) {
+                cur = RectF(r)
+            } else if (Math.abs(r.centerY() - c.centerY()) < c.height() * 0.6f) {
+                c.union(r)
+            } else {
+                out.add(c)
+                cur = RectF(r)
+            }
+        }
+        val last = cur
+        if (last != null) out.add(last)
+        return out
     }
 }

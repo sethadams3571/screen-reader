@@ -91,6 +91,14 @@ class MainActivity : Activity() {
         barSwitch.setPadding(0, px(6), 0, px(6))
         col.addView(barSwitch)
 
+        val hlSwitch = Switch(this)
+        hlSwitch.text = "Highlight the text being read"
+        hlSwitch.setTextColor(0xFFE8EAED.toInt())
+        hlSwitch.isChecked = Prefs.highlight(this)
+        hlSwitch.setOnCheckedChangeListener { _, v -> Prefs.setHighlight(this, v) }
+        hlSwitch.setPadding(0, px(6), 0, px(6))
+        col.addView(hlSwitch)
+
         val rateLabel = label("", 16f)
         val rateNow = Prefs.rate(this)
         rateLabel.text = "Speed: " + String.format(Locale.US, "%.2f", rateNow) + "×"
