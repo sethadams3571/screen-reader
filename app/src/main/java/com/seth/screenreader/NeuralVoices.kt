@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import org.apache.commons.compress.archivers.ArchiveEntry
@@ -21,24 +22,47 @@ import java.net.URL
 
 /** Catalogue and downloader for the offline neural voices (Piper voices run through sherpa-onnx). */
 object NeuralVoices {
-    class Def(val lang: String, val label: String, val dir: String, val sizeMb: Int) {
+    class Def(
+        val lang: String,
+        val label: String,
+        val dir: String,
+        val sizeMb: Int,
+        val kind: String = "vits"
+    ) {
         val url: String
             get() = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$dir.tar.bz2"
     }
 
     val all = listOf(
         Def("en", "English – Lessac (US)", "vits-piper-en_US-lessac-medium", 75),
-        Def("ar", "Arabic – Kareem (Jordan)", "vits-piper-ar_JO-kareem-medium", 70)
+        Def("ar", "Arabic – Kareem (Jordan)", "vits-piper-ar_JO-kareem-medium", 70),
+        Def("en", "English – Kokoro (more natural, large download)", "kokoro-en-v0_19", 330, "kokoro")
     )
 
-    fun forLang(lang: String): Def = all.first { it.lang == lang }
+    val kokoroSpeakers = listOf(
+        "af", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_adam",
+        "am_michael", "bf_emma", "bf_isabella", "bm_george", "bm_lewis"
+    )
+
+    /** The basic voice for a language (Lessac for English, Kareem for Arabic). */
+    fun forLang(lang: String): Def = all.first { it.lang == lang && it.kind == "vits" }
+
+    val kokoro: Def get() = all.first { it.kind == "kokoro" }
+
+    /** The voice actually used for [lang]: Kokoro for English when chosen and installed. */
+    fun active(c: Context, lang: String): Def {
+        if (lang == "en" && Prefs.enVoice(c) == "kokoro" && installed(c, kokoro)) return kokoro
+        return forLang(lang)
+    }
 
     private fun root(c: Context) = File(c.filesDir, "voices")
     fun dir(c: Context, d: Def) = File(root(c), d.dir)
     fun installed(c: Context, d: Def) = File(dir(c, d), ".ok").exists()
 
-    fun modelFile(c: Context, d: Def): File? =
-        dir(c, d).listFiles()?.firstOrNull { it.name.endsWith(".onnx") }
+    fun modelFile(c: Context, d: Def): File? {
+        val files = dir(c, d).listFiles() ?: return null
+        return files.firstOrNull { it.name == "model.onnx" } ?: files.firstOrNull { it.name.endsWith(".onnx") }
+    }
 
     fun delete(c: Context, d: Def) {
         dir(c, d).deleteRecursively()
@@ -125,30 +149,43 @@ class NeuralEngine(private val ctx: Context) {
     private var track: AudioTrack? = null
 
     @Synchronized
-    private fun model(lang: String): OfflineTts? {
-        models[lang]?.let { return it }
-        val d = NeuralVoices.forLang(lang)
+    private fun model(d: NeuralVoices.Def): OfflineTts? {
+        models[d.dir]?.let { return it }
         if (!NeuralVoices.installed(ctx, d)) return null
         val dir = NeuralVoices.dir(ctx, d)
         val onnx = NeuralVoices.modelFile(ctx, d) ?: return null
-        val vits = OfflineTtsVitsModelConfig(
-            model = onnx.absolutePath,
-            tokens = File(dir, "tokens.txt").absolutePath,
-            dataDir = File(dir, "espeak-ng-data").absolutePath
-        )
-        val cfg = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(vits = vits, numThreads = 4, debug = false, provider = "cpu")
-        )
-        val m = OfflineTts(config = cfg)
-        models[lang] = m
+        val mc = if (d.kind == "kokoro") {
+            OfflineTtsModelConfig(
+                kokoro = OfflineTtsKokoroModelConfig(
+                    model = onnx.absolutePath,
+                    voices = File(dir, "voices.bin").absolutePath,
+                    tokens = File(dir, "tokens.txt").absolutePath,
+                    dataDir = File(dir, "espeak-ng-data").absolutePath
+                ),
+                numThreads = 4, debug = false, provider = "cpu"
+            )
+        } else {
+            OfflineTtsModelConfig(
+                vits = OfflineTtsVitsModelConfig(
+                    model = onnx.absolutePath,
+                    tokens = File(dir, "tokens.txt").absolutePath,
+                    dataDir = File(dir, "espeak-ng-data").absolutePath
+                ),
+                numThreads = 4, debug = false, provider = "cpu"
+            )
+        }
+        val m = OfflineTts(config = OfflineTtsConfig(model = mc))
+        models[d.dir] = m
         return m
     }
 
-    /** Blocking and slow: call from a background thread. */
-    fun synth(lang: String, text: String, speed: Float): Audio? {
+    /** Blocking and slow: call from a background thread. [forced] picks a specific voice. */
+    fun synth(lang: String, text: String, speed: Float, forced: NeuralVoices.Def? = null): Audio? {
         return try {
-            val m = model(lang) ?: return null
-            val a = m.generate(text = text, sid = 0, speed = speed)
+            val d = forced ?: NeuralVoices.active(ctx, lang)
+            val m = model(d) ?: return null
+            val sid = if (d.kind == "kokoro") Prefs.kokoroSid(ctx) else 0
+            val a = m.generate(text = text, sid = sid, speed = speed)
             if (a.samples.isEmpty()) null else Audio(a.samples, a.sampleRate)
         } catch (e: Throwable) {
             null

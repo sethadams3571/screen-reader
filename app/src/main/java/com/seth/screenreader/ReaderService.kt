@@ -707,12 +707,17 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun useNeural(lang: String): Boolean =
-        Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))
+        Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.active(this, lang))
 
     /** What the voice is actually given: the sentence with the pronunciation rules applied. */
     private fun spoken(s: Sentence): String = Pron.apply(this, s.text, s.lang)
 
-    private fun keyFor(s: Sentence, speed: Float) = "${s.lang}|$speed|${spoken(s)}"
+    private fun voiceTag(lang: String): String {
+        val d = NeuralVoices.active(this, lang)
+        return d.dir + (if (d.kind == "kokoro") Prefs.kokoroSid(this) else 0)
+    }
+
+    private fun keyFor(s: Sentence, speed: Float) = "${voiceTag(s.lang)}|${s.lang}|$speed|${spoken(s)}"
 
     private fun ensureSynth(s: Sentence, speed: Float) {
         val key = keyFor(s, speed)
@@ -779,6 +784,11 @@ class ReaderService : AccessibilityService() {
         // Prepare the next sentence while this one plays, so there is no gap.
         val next = queue.getOrNull(idx + 1)
         if (next != null && useNeural(next.lang)) ensureSynth(next, Prefs.rate(this))
+        // Kokoro is slower to generate, so stay two sentences ahead.
+        val next2 = queue.getOrNull(idx + 2)
+        if (next2 != null && useNeural(next2.lang) &&
+            NeuralVoices.active(this, next2.lang).kind == "kokoro"
+        ) ensureSynth(next2, Prefs.rate(this))
     }
 
     private fun resumeNeural() {

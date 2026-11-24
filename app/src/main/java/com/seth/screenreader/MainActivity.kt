@@ -151,8 +151,9 @@ class MainActivity : Activity() {
         col.addView(label("Voices", 22f))
         col.addView(
             label(
-                "Download a natural voice once (over Wi-Fi, about 70 MB each). It then works " +
-                    "offline and is used automatically.",
+                "Download a natural voice once (over Wi-Fi). It then works offline and is used " +
+                    "automatically. Kokoro is the most natural English voice but is a large download " +
+                    "and a little slower to start each sentence.",
                 14f
             )
         )
@@ -570,28 +571,62 @@ class MainActivity : Activity() {
     private val voiceButton = HashMap<String, Button>()
 
     private fun addVoiceRow(col: LinearLayout, d: NeuralVoices.Def) {
-        col.addView(label(if (d.lang == "ar") "Arabic" else "English", 18f))
+        col.addView(label(d.label, 18f))
         val st = label("", 14f)
         st.setPadding(0, 0, 0, px(4))
-        voiceStatus[d.lang] = st
+        voiceStatus[d.dir] = st
         col.addView(st)
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         val btn = button("") { onVoiceButton(d) }
-        voiceButton[d.lang] = btn
-        val testBtn = button("Test") { test(d.lang, false) }
+        voiceButton[d.dir] = btn
+        val testBtn = button("Test") { test(d.lang, false, null, true, d) }
         row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f))
         row.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(row)
+        if (d.kind == "kokoro") {
+            val sw = Switch(this)
+            sw.text = "Use Kokoro for English"
+            sw.setTextColor(0xFFE8EAED.toInt())
+            sw.isChecked = Prefs.enVoice(this) == "kokoro"
+            sw.setOnCheckedChangeListener { _, v -> Prefs.setEnVoice(this, if (v) "kokoro" else "lessac") }
+            sw.setPadding(0, px(6), 0, px(6))
+            kokoroSwitch = sw
+            col.addView(sw)
+            col.addView(label("Kokoro voice", 14f))
+            val sp = Spinner(this)
+            sp.adapter = ArrayAdapter(
+                this, android.R.layout.simple_spinner_dropdown_item,
+                NeuralVoices.kokoroSpeakers.map { speakerLabel(it) }
+            )
+            sp.setSelection(Prefs.kokoroSid(this).coerceIn(0, NeuralVoices.kokoroSpeakers.size - 1), false)
+            sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, position: Int, id: Long) {
+                    Prefs.setKokoroSid(this@MainActivity, position)
+                }
+
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+            col.addView(sp)
+        }
         refreshVoice(d)
+    }
+
+    private var kokoroSwitch: Switch? = null
+
+    private fun speakerLabel(n: String): String {
+        val accent = if (n.startsWith("b")) "British" else "American"
+        val sex = if (n.length > 1 && n[1] == 'f') "female" else "male"
+        val who = if (n.contains('_')) n.substringAfter('_').replaceFirstChar { it.uppercase() } else "Default"
+        return who + " – " + accent + " " + sex
     }
 
     private fun refreshVoice(d: NeuralVoices.Def) {
         val inst = NeuralVoices.installed(this, d)
-        voiceStatus[d.lang]?.text =
-            if (inst) "✓ Natural voice installed (${d.label})"
-            else "Not downloaded yet (about ${d.sizeMb} MB). Using the system voice for now."
-        val btn = voiceButton[d.lang] ?: return
+        voiceStatus[d.dir]?.text =
+            if (inst) "✓ Installed"
+            else "Not downloaded yet (about ${d.sizeMb} MB)."
+        val btn = voiceButton[d.dir] ?: return
         btn.text = if (inst) "Remove voice" else "Download natural voice"
         btn.isEnabled = true
     }
@@ -599,31 +634,44 @@ class MainActivity : Activity() {
     private fun onVoiceButton(d: NeuralVoices.Def) {
         if (NeuralVoices.installed(this, d)) {
             NeuralVoices.delete(this, d)
+            if (d.kind == "kokoro") {
+                Prefs.setEnVoice(this, "lessac")
+                kokoroSwitch?.isChecked = false
+            }
             refreshVoice(d)
             return
         }
-        val btn = voiceButton[d.lang] ?: return
+        val btn = voiceButton[d.dir] ?: return
         btn.isEnabled = false
         btn.text = "Downloading… 0%"
         Thread {
             val err = NeuralVoices.download(this, d) { p -> runOnUiThread { btn.text = "Downloading… $p%" } }
             runOnUiThread {
                 refreshVoice(d)
-                if (err != null) voiceStatus[d.lang]?.text = "✗ " + err
+                if (err != null) {
+                    voiceStatus[d.dir]?.text = "✗ " + err
+                } else if (d.kind == "kokoro") {
+                    Prefs.setEnVoice(this, "kokoro")
+                    kokoroSwitch?.isChecked = true
+                }
             }
         }.start()
     }
 
-    private fun test(lang: String, forceSystem: Boolean, text: String? = null, rules: Boolean = true) {
+    private fun test(
+        lang: String, forceSystem: Boolean, text: String? = null, rules: Boolean = true,
+        forced: NeuralVoices.Def? = null
+    ) {
         val base = text ?: if (lang == "ar") "مرحبا، هذا اختبار للصوت." else "Hello, this is a test of the reading voice."
         val sample = if (rules) Pron.apply(this, base, lang) else base
-        if (!forceSystem && Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.forLang(lang))) {
+        val def = forced ?: NeuralVoices.active(this, lang)
+        if (!forceSystem && (forced != null || Prefs.neural(this)) && NeuralVoices.installed(this, def)) {
             Thread {
-                val a = neuralEngine.synth(lang, sample, Prefs.rate(this))
+                val a = neuralEngine.synth(lang, sample, Prefs.rate(this), forced)
                 if (a != null) {
                     neuralEngine.play(a.samples, a.rate) {}
                 } else {
-                    runOnUiThread { voiceStatus[lang]?.text = "Could not start the natural voice" }
+                    runOnUiThread { voiceStatus[def.dir]?.text = "Could not start the natural voice" }
                 }
             }.start()
             return

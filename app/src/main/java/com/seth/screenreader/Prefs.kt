@@ -36,6 +36,14 @@ object Prefs {
     fun dodgeHighlight(c: Context) = sp(c).getBoolean("dodgeHighlight", true)
     fun setDodgeHighlight(c: Context, v: Boolean) = sp(c).edit().putBoolean("dodgeHighlight", v).apply()
 
+    /** Which English natural voice to use: "lessac" or "kokoro". */
+    fun enVoice(c: Context) = sp(c).getString("enVoice", "lessac") ?: "lessac"
+    fun setEnVoice(c: Context, v: String) = sp(c).edit().putString("enVoice", v).apply()
+
+    /** Kokoro speaker number. */
+    fun kokoroSid(c: Context) = sp(c).getInt("kokoroSid", 1)
+    fun setKokoroSid(c: Context, v: Int) = sp(c).edit().putInt("kokoroSid", v).apply()
+
     fun rate(c: Context) = sp(c).getFloat("rate", 1.0f)
     fun setRate(c: Context, v: Float) = sp(c).edit().putFloat("rate", v).apply()
 
