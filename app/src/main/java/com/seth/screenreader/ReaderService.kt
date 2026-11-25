@@ -325,7 +325,18 @@ class ReaderService : AccessibilityService() {
         if (!t.isNullOrBlank() && !n.isPassword && !(skipJunk && isJunkText(n, t))) {
             val r = Rect()
             n.getBoundsInScreen(r)
-            out.add(Triple(r.top, r.left, t))
+            val a = area
+            if (a == null) {
+                out.add(Triple(r.top, r.left, t))
+            } else {
+                val dm = resources.displayMetrics
+                val c = Rect(r)
+                if (c.intersect(0, 0, dm.widthPixels, dm.heightPixels) &&
+                    a.contains(c.centerX().toFloat(), c.centerY().toFloat())
+                ) {
+                    out.add(Triple(r.top, r.left, t))
+                }
+            }
         }
         for (i in 0 until n.childCount) collect(n.getChild(i), out, depth + 1)
     }
@@ -878,7 +889,7 @@ class ReaderService : AccessibilityService() {
         val dm = resources.displayMetrics
         val dp = dm.density
         // Narrow screens (portrait): make the buttons slimmer so the whole bar fits.
-        val btnW = Math.min(54 * dp, (dm.widthPixels - 110 * dp) / 11f).toInt()
+        val btnW = Math.min(54 * dp, (dm.widthPixels - 110 * dp) / 12f).toInt()
 
         fun button(label: String, desc: String, size: Float, onClick: () -> Unit): TextView {
             val tv = TextView(this)
@@ -934,11 +945,13 @@ class ReaderService : AccessibilityService() {
             tapBtnRef = tapBtn
         }
         tapBtnRef = tapBtn
+        val areaBtn = button("Area", "Choose the part of the screen to read", 14f) { areaClick() }
+        areaBtnRef = areaBtn
         val sleepBtn = button("Zz", "Sleep timer: pause reading after 15, 30 or 60 minutes", 14f) {}
         sleepBtn.setOnClickListener { cycleSleep() }
         sleepBtnRef = sleepBtn
         val closeBtn = button("✕", "Hide the bar and stop reading", 20f) { hideBar() }
-        val extras = listOf(prev, next, again, ocrBtn, trBtn, tapBtn, sleepBtn, stop)
+        val extras = listOf(prev, next, again, ocrBtn, trBtn, tapBtn, areaBtn, sleepBtn, stop)
         val toggle = button("−", "Shrink or expand the bar", 26f) { }
         toggle.setOnClickListener {
             val shrink = prev.visibility == View.VISIBLE
@@ -955,6 +968,7 @@ class ReaderService : AccessibilityService() {
         row.addView(ocrBtn)
         row.addView(trBtn)
         row.addView(tapBtn)
+        row.addView(areaBtn)
         row.addView(sleepBtn)
         row.addView(stop)
         row.addView(toggle)
@@ -1083,6 +1097,7 @@ class ReaderService : AccessibilityService() {
         playBtn = null
         barLp = null
         tapBtnRef = null
+        areaBtnRef = null
         sleepBtnRef = null
     }
 
@@ -1219,25 +1234,72 @@ class ReaderService : AccessibilityService() {
     private var tapBtnRef: TextView? = null
     private var highlightLp: WindowManager.LayoutParams? = null
 
-    private fun setSelectMode(on: Boolean) {
-        selectMode = on
+    private var areaDraw = false
+    private var area: RectF? = null
+    private var areaBtnRef: TextView? = null
+
+    /** Applies tap mode / area-drawing mode to the full-screen window (touchable only in those modes). */
+    private fun applyMode() {
         val hv = highlightView ?: return
         val lp = highlightLp ?: return
+        val on = selectMode || areaDraw
         var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         if (!on) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         lp.flags = f
-        hv.selectMode = on
+        hv.mode = if (areaDraw) 2 else if (selectMode) 1 else 0
+        hv.area = area
         try {
             wm.updateViewLayout(hv, lp)
         } catch (e: Exception) {
         }
         hv.invalidate()
-        tapBtnRef?.text = if (on) "Tap ✓" else "Tap"
+        tapBtnRef?.text = if (selectMode) "Tap ✓" else "Tap"
+        areaBtnRef?.text = if (area != null || areaDraw) "Area ✓" else "Area"
+    }
+
+    private fun setSelectMode(on: Boolean) {
+        selectMode = on
+        if (on) areaDraw = false
+        applyMode()
         if (on) {
             toast("Tap mode: tap a sentence to read from there. Long-press a word to add a pronunciation. Scrolling is off until you tap Tap again.")
         }
+    }
+
+    private fun areaClick() {
+        when {
+            areaDraw -> {
+                areaDraw = false
+                applyMode()
+            }
+            area != null -> {
+                area = null
+                applyMode()
+                toast("Area cleared: reading the whole screen")
+                restartForArea()
+            }
+            else -> {
+                selectMode = false
+                areaDraw = true
+                applyMode()
+                toast("Drag to choose the area to read")
+            }
+        }
+    }
+
+    private fun onAreaChosen(r: RectF) {
+        area = r
+        areaDraw = false
+        applyMode()
+        toast("Reading only this area")
+        restartForArea()
+    }
+
+    private fun restartForArea() {
+        if (state == State.IDLE) return
+        if (ocrMode) startOcr() else startFresh()
     }
 
     private fun nodeAt(n: AccessibilityNodeInfo?, x: Int, y: Int, depth: Int): AccessibilityNodeInfo? {
@@ -1412,6 +1474,7 @@ class ReaderService : AccessibilityService() {
         ocrBusy = true
         // Hide our own bar and highlight so they are not part of the picture.
         overlay?.visibility = View.INVISIBLE
+        highlightView?.visibility = View.INVISIBLE
         setHl(emptyList())
         handler.postDelayed({
             try {
@@ -1431,7 +1494,20 @@ class ReaderService : AccessibilityService() {
                                 result.hardwareBuffer.close()
                             } catch (e: Exception) {
                             }
-                            handler.post { overlay?.visibility = View.VISIBLE }
+                            handler.post { overlay?.visibility = View.VISIBLE; highlightView?.visibility = View.VISIBLE }
+                            val a = area
+                            if (bmp != null && a != null) {
+                                try {
+                                    val x = a.left.toInt().coerceIn(0, bmp.width - 1)
+                                    val y = a.top.toInt().coerceIn(0, bmp.height - 1)
+                                    val w = (a.right.toInt() - x).coerceIn(1, bmp.width - x)
+                                    val h = (a.bottom.toInt() - y).coerceIn(1, bmp.height - y)
+                                    val cropped = Bitmap.createBitmap(bmp, x, y, w, h)
+                                    if (cropped !== bmp) bmp.recycle()
+                                    bmp = cropped
+                                } catch (e: Exception) {
+                                }
+                            }
                             val text = if (bmp != null) ocr.recognize(bmp) else ""
                             handler.post {
                                 ocrBusy = false
@@ -1441,7 +1517,7 @@ class ReaderService : AccessibilityService() {
 
                         override fun onFailure(errorCode: Int) {
                             handler.post {
-                                overlay?.visibility = View.VISIBLE
+                                overlay?.visibility = View.VISIBLE; highlightView?.visibility = View.VISIBLE
                                 ocrBusy = false
                                 toast("Could not capture the screen")
                                 cb(0)
@@ -1450,7 +1526,7 @@ class ReaderService : AccessibilityService() {
                     }
                 )
             } catch (e: Exception) {
-                overlay?.visibility = View.VISIBLE
+                overlay?.visibility = View.VISIBLE; highlightView?.visibility = View.VISIBLE
                 ocrBusy = false
                 cb(0)
             }
@@ -1623,7 +1699,14 @@ class ReaderService : AccessibilityService() {
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG)
         private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG)
         private val hintText = Paint(Paint.ANTI_ALIAS_FLAG)
-        var selectMode = false
+        var mode = 0   // 0 normal, 1 tap mode, 2 drawing an area
+        var area: RectF? = null
+        var onArea: ((RectF) -> Unit)? = null
+        private var dragRect: RectF? = null
+        private var ax = 0f
+        private var ay = 0f
+        private val areaPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val dragPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         var onTap: ((Float, Float) -> Unit)? = null
         var onLong: ((Float, Float) -> Unit)? = null
 
@@ -1646,6 +1729,10 @@ class ReaderService : AccessibilityService() {
             edge.style = Paint.Style.STROKE
             edge.strokeWidth = 4 * d
             edge.color = 0xFF8AB4F8.toInt()
+            areaPaint.style = Paint.Style.STROKE
+            areaPaint.strokeWidth = 3 * d
+            areaPaint.color = 0xFF81C995.toInt()
+            dragPaint.color = 0x3381C995
             hintBg.color = 0xEE202124.toInt()
             hintText.color = 0xFFE8EAED.toInt()
             hintText.textSize = 15 * d
@@ -1653,9 +1740,41 @@ class ReaderService : AccessibilityService() {
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (!selectMode) return false
-            detector.onTouchEvent(event)
-            return true
+            when (mode) {
+                1 -> {
+                    detector.onTouchEvent(event)
+                    return true
+                }
+                2 -> {
+                    val d = resources.displayMetrics.density
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            ax = event.rawX
+                            ay = event.rawY
+                            dragRect = RectF(ax, ay, ax, ay)
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            dragRect = RectF(
+                                Math.min(ax, event.rawX), Math.min(ay, event.rawY),
+                                Math.max(ax, event.rawX), Math.max(ay, event.rawY)
+                            )
+                            invalidate()
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val r = dragRect
+                            dragRect = null
+                            invalidate()
+                            if (r != null && r.width() > 40 * d && r.height() > 40 * d) onArea?.invoke(r)
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            dragRect = null
+                            invalidate()
+                        }
+                    }
+                    return true
+                }
+                else -> return false
+            }
         }
 
         fun setRects(r: List<RectF>) {
@@ -1666,10 +1785,20 @@ class ReaderService : AccessibilityService() {
         override fun onDraw(canvas: Canvas) {
             val loc = IntArray(2)
             getLocationOnScreen(loc)
-            if (selectMode) {
+            val a = area
+            if (a != null) {
+                canvas.drawRect(a.left - loc[0], a.top - loc[1], a.right - loc[0], a.bottom - loc[1], areaPaint)
+            }
+            val dr = dragRect
+            if (dr != null) {
+                canvas.drawRect(dr.left - loc[0], dr.top - loc[1], dr.right - loc[0], dr.bottom - loc[1], dragPaint)
+                canvas.drawRect(dr.left - loc[0], dr.top - loc[1], dr.right - loc[0], dr.bottom - loc[1], areaPaint)
+            }
+            if (mode != 0) {
                 val d = resources.displayMetrics.density
                 canvas.drawRect(2 * d, 2 * d, width - 2 * d, height - 2 * d, edge)
-                val msg = "Tap a sentence to read from it  ·  long-press a word to add a pronunciation"
+                val msg = if (mode == 2) "Drag a box over the part you want read"
+                else "Tap a sentence to read from it  ·  long-press a word to add a pronunciation"
                 val w = hintText.measureText(msg) + 36 * d
                 val top = 14 * d
                 canvas.drawRoundRect(
@@ -1703,6 +1832,7 @@ class ReaderService : AccessibilityService() {
         lp.gravity = Gravity.TOP or Gravity.START
         hv.onTap = { x, y -> onTapAt(x, y) }
         hv.onLong = { x, y -> onLongPressAt(x, y) }
+        hv.onArea = { r -> onAreaChosen(r) }
         highlightLp = lp
         try {
             wm.addView(hv, lp)
