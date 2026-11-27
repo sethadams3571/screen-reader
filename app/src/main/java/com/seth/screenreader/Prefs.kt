@@ -24,6 +24,10 @@ object Prefs {
     fun translate(c: Context) = sp(c).getBoolean("translate", false)
     fun setTranslate(c: Context, v: Boolean) = sp(c).edit().putBoolean("translate", v).apply()
 
+    /** With translation on: read only the translation (not the original first). */
+    fun trOnly(c: Context) = sp(c).getBoolean("trOnly", false)
+    fun setTrOnly(c: Context, v: Boolean) = sp(c).edit().putBoolean("trOnly", v).apply()
+
     /** Optional DeepL API key for higher-quality translation. */
     fun deeplKey(c: Context): String? = sp(c).getString("deeplKey", null)
     fun setDeeplKey(c: Context, v: String?) = sp(c).edit().putString("deeplKey", v).apply()

@@ -505,6 +505,11 @@ class ReaderService : AccessibilityService() {
             requestTranslation(orig)
             queue.getOrNull(idx + 1)?.let { requestTranslation(it) }
         }
+        if (phase == 0 && translateOn() && Prefs.trOnly(this)) {
+            // Translation only: skip the original and go straight to its translation.
+            beginTranslationPhase()
+            return
+        }
         val s = if (phase == 1) (transSentence ?: orig) else orig
         if (useNeural(s.lang)) {
             baseOffset = 0

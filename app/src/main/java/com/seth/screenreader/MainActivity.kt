@@ -3,18 +3,23 @@ package com.seth.screenreader
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import android.text.Editable
 import android.text.TextWatcher
-import android.widget.EditText
-import android.speech.tts.Voice
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -25,21 +30,77 @@ import java.util.Locale
 
 class MainActivity : Activity() {
 
+    companion object {
+        /** Page shown last (index), or -1 for the menu on narrow screens. Survives rotation. */
+        private var lastPage = 0
+    }
+
+    private class Page(val title: String, val sub: String, val icon: Int)
+
+    private val pages by lazy {
+        listOf(
+            Page("Home", "Status and getting started", R.drawable.ic_home),
+            Page("Playback", "Speed, auto-scroll, highlighting", R.drawable.ic_play_circle),
+            Page("Voices", "English & Arabic voices, downloads", R.drawable.ic_mic),
+            Page("Translation", "Reading mode, offline data, DeepL", R.drawable.ic_translate),
+            Page("Pronunciation", "Custom words and diacritics", R.drawable.ic_waveform),
+            Page("OCR", "Scan images and PDFs", R.drawable.ic_scan),
+            Page("Accessibility", "Floating bar, permissions, off switch", R.drawable.ic_accessibility)
+        )
+    }
+
+    private val cBg = 0xFF0B0B14.toInt()
+    private val cCard = 0xFF16162A.toInt()
+    private val cStroke = 0xFF2E2E4A.toInt()
+    private val cAccent = 0xFF6D5CFF.toInt()
+    private val cAccent2 = 0xFF4B3AD9.toInt()
+    private val cText = 0xFFE8EAED.toInt()
+    private val cMuted = 0xFF9AA0A6.toInt()
+
     private var tts: TextToSpeech? = null
-    private lateinit var status: TextView
+    private var ttsReady = false
     private lateinit var enSpinner: Spinner
     private lateinit var arSpinner: Spinner
     private lateinit var arHint: TextView
     private var density = 1f
+    private var wide = false
+    private lateinit var contentHost: FrameLayout
+    private val navItems = ArrayList<LinearLayout>()
+    private val statusViews = ArrayList<TextView>()
 
     private fun px(v: Int) = (v * density).toInt()
+
+    // ---------------------------------------------------------------- styling helpers
+
+    private fun rounded(color: Int, radiusDp: Int = 16, stroke: Int = 0): GradientDrawable {
+        val g = GradientDrawable()
+        g.setColor(color)
+        g.cornerRadius = radiusDp * density
+        if (stroke != 0) g.setStroke(px(1), stroke)
+        return g
+    }
+
+    private fun accentBg(radiusDp: Int = 16): GradientDrawable {
+        val g = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(cAccent, cAccent2))
+        g.cornerRadius = radiusDp * density
+        return g
+    }
 
     private fun label(t: String, size: Float = 16f): TextView {
         val tv = TextView(this)
         tv.text = t
         tv.textSize = size
-        tv.setTextColor(0xFFE8EAED.toInt())
+        tv.setTextColor(cText)
         tv.setPadding(0, px(14), 0, px(4))
+        return tv
+    }
+
+    private fun muted(t: String, size: Float = 14f): TextView {
+        val tv = TextView(this)
+        tv.text = t
+        tv.textSize = size
+        tv.setTextColor(cMuted)
+        tv.setPadding(0, px(2), 0, px(6))
         return tv
     }
 
@@ -47,203 +108,483 @@ class MainActivity : Activity() {
         val b = Button(this)
         b.text = t
         b.setAllCaps(false)
+        b.setTextColor(cText)
+        b.background = rounded(0xFF26264A.toInt(), 14, cStroke)
+        b.stateListAnimator = null
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(0, px(4), 0, px(4))
+        b.layoutParams = lp
         b.setOnClickListener { onClick() }
         return b
     }
 
+    private fun primaryButton(t: String, onClick: () -> Unit): Button {
+        val b = button(t, onClick)
+        b.background = accentBg(14)
+        return b
+    }
+
+    private fun icon(res: Int, sizeDp: Int, tint: Int): ImageView {
+        val iv = ImageView(this)
+        iv.setImageResource(res)
+        iv.setColorFilter(tint)
+        iv.layoutParams = LinearLayout.LayoutParams(px(sizeDp), px(sizeDp))
+        return iv
+    }
+
+    /** A rounded card added to [parent]; returns the card's content column. */
+    private fun card(parent: LinearLayout, title: String? = null, sub: String? = null): LinearLayout {
+        val c = LinearLayout(this)
+        c.orientation = LinearLayout.VERTICAL
+        c.background = rounded(cCard, 20, cStroke)
+        c.setPadding(px(18), px(14), px(18), px(14))
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(0, 0, 0, px(14))
+        c.layoutParams = lp
+        if (title != null) {
+            val t = TextView(this)
+            t.text = title
+            t.textSize = 18f
+            t.setTextColor(cText)
+            t.setTypeface(t.typeface, android.graphics.Typeface.BOLD)
+            c.addView(t)
+        }
+        if (sub != null) c.addView(muted(sub))
+        parent.addView(c)
+        return c
+    }
+
+    private fun switchRow(
+        parent: LinearLayout, title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit
+    ): Switch {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(0, px(8), 0, px(8))
+        val texts = LinearLayout(this)
+        texts.orientation = LinearLayout.VERTICAL
+        val t = TextView(this)
+        t.text = title
+        t.textSize = 16f
+        t.setTextColor(cText)
+        texts.addView(t)
+        if (sub != null) {
+            val st = TextView(this)
+            st.text = sub
+            st.textSize = 13f
+            st.setTextColor(cMuted)
+            texts.addView(st)
+        }
+        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val sw = Switch(this)
+        sw.isChecked = checked
+        sw.setOnCheckedChangeListener { _, v -> onChange(v) }
+        row.addView(sw)
+        row.setOnClickListener { sw.toggle() }
+        parent.addView(row)
+        return sw
+    }
+
+    // ---------------------------------------------------------------- shell: menu + pages
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         density = resources.displayMetrics.density
+        wide = resources.configuration.screenWidthDp >= 840
+        buildShell()
 
+        // Android 13+ needs permission to show the lock-screen / notification controls.
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+
+        tts = TextToSpeech(this) { ok ->
+            if (ok == TextToSpeech.SUCCESS) runOnUiThread {
+                ttsReady = true
+                populateVoices()
+            }
+        }
+    }
+
+    private fun buildShell() {
+        contentHost = FrameLayout(this)
+        val root = LinearLayout(this)
+        root.setBackgroundColor(cBg)
+        if (wide) {
+            root.orientation = LinearLayout.HORIZONTAL
+            root.addView(buildSidebar(), LinearLayout.LayoutParams(px(300), ViewGroup.LayoutParams.MATCH_PARENT))
+            val div = View(this)
+            div.setBackgroundColor(cStroke)
+            root.addView(div, LinearLayout.LayoutParams(px(1), ViewGroup.LayoutParams.MATCH_PARENT))
+            root.addView(contentHost, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            showPage(lastPage.coerceIn(0, pages.size - 1))
+        } else {
+            root.orientation = LinearLayout.VERTICAL
+            root.addView(
+                contentHost,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            if (lastPage in pages.indices) showPage(lastPage) else showMenu()
+        }
+        setContentView(root)
+    }
+
+    private fun buildSidebar(): View {
+        val side = LinearLayout(this)
+        side.orientation = LinearLayout.VERTICAL
+        side.setPadding(px(14), px(20), px(14), px(14))
+
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        head.setPadding(px(6), 0, 0, px(18))
+        head.addView(icon(R.drawable.ic_speaker, 40, cAccent))
+        val ht = LinearLayout(this)
+        ht.orientation = LinearLayout.VERTICAL
+        ht.setPadding(px(12), 0, 0, 0)
+        val name = TextView(this)
+        name.text = "Screen Reader"
+        name.textSize = 20f
+        name.setTextColor(cText)
+        name.setTypeface(name.typeface, android.graphics.Typeface.BOLD)
+        ht.addView(name)
+        val tag = TextView(this)
+        tag.text = "Read · Listen · Understand"
+        tag.textSize = 12f
+        tag.setTextColor(cMuted)
+        ht.addView(tag)
+        head.addView(ht)
+        side.addView(head)
+
+        navItems.clear()
+        for (i in pages.indices) {
+            val p = pages[i]
+            val item = LinearLayout(this)
+            item.orientation = LinearLayout.HORIZONTAL
+            item.gravity = Gravity.CENTER_VERTICAL
+            item.setPadding(px(14), px(12), px(14), px(12))
+            item.addView(icon(p.icon, 26, cText))
+            val tx = LinearLayout(this)
+            tx.orientation = LinearLayout.VERTICAL
+            tx.setPadding(px(14), 0, 0, 0)
+            val t = TextView(this)
+            t.text = p.title
+            t.textSize = 16f
+            t.setTextColor(cText)
+            tx.addView(t)
+            val st = TextView(this)
+            st.text = p.sub
+            st.textSize = 12f
+            st.setTextColor(cMuted)
+            tx.addView(st)
+            item.addView(tx)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(0, 0, 0, px(8))
+            item.layoutParams = lp
+            item.setOnClickListener { showPage(i) }
+            navItems.add(item)
+            side.addView(item)
+        }
+        val sc = ScrollView(this)
+        sc.addView(side)
+        return sc
+    }
+
+    private fun highlightNav(sel: Int) {
+        for (i in navItems.indices) {
+            navItems[i].background = if (i == sel) accentBg(16) else rounded(cCard, 16, cStroke)
+        }
+    }
+
+    /** Narrow screens: a list of cards, tap one to open it. */
+    private fun showMenu() {
+        lastPage = -1
+        statusViews.clear()
+        contentHost.removeAllViews()
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
-        col.setPadding(px(24), px(32), px(24), px(40))
+        col.setPadding(px(20), px(24), px(20), px(28))
 
-        col.addView(label("Screen Reader", 28f))
-        status = label("", 16f)
-        col.addView(status)
-        col.addView(
-            label(
-                "Open any app, then use the floating bar: ▶/⏸ play and pause, ⏮ ⏭ previous and " +
-                    "next sentence, ↻ read this screen from the start, ■ stop. Drag the ⋮⋮ handle to move it. " +
-                    "Tap = tap a sentence to read from there. Zz = sleep timer.",
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        head.addView(icon(R.drawable.ic_speaker, 44, cAccent))
+        val ht = LinearLayout(this)
+        ht.orientation = LinearLayout.VERTICAL
+        ht.setPadding(px(12), 0, 0, 0)
+        val name = TextView(this)
+        name.text = "Screen Reader"
+        name.textSize = 26f
+        name.setTextColor(cText)
+        name.setTypeface(name.typeface, android.graphics.Typeface.BOLD)
+        ht.addView(name)
+        val st = TextView(this)
+        st.textSize = 14f
+        statusViews.add(st)
+        ht.addView(st)
+        head.addView(ht)
+        col.addView(head)
+        col.addView(View(this), LinearLayout.LayoutParams(1, px(16)))
+        refreshStatus()
+
+        for (i in pages.indices) {
+            val p = pages[i]
+            val item = LinearLayout(this)
+            item.orientation = LinearLayout.HORIZONTAL
+            item.gravity = Gravity.CENTER_VERTICAL
+            item.background = rounded(cCard, 20, cStroke)
+            item.setPadding(px(16), px(16), px(16), px(16))
+            item.addView(icon(p.icon, 28, cAccent))
+            val tx = LinearLayout(this)
+            tx.orientation = LinearLayout.VERTICAL
+            tx.setPadding(px(16), 0, 0, 0)
+            val t = TextView(this)
+            t.text = p.title
+            t.textSize = 17f
+            t.setTextColor(cText)
+            tx.addView(t)
+            val s2 = TextView(this)
+            s2.text = p.sub
+            s2.textSize = 13f
+            s2.setTextColor(cMuted)
+            tx.addView(s2)
+            item.addView(tx, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val chev = TextView(this)
+            chev.text = "›"
+            chev.textSize = 26f
+            chev.setTextColor(cMuted)
+            item.addView(chev)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(0, 0, 0, px(12))
+            item.layoutParams = lp
+            item.setOnClickListener { showPage(i) }
+            col.addView(item)
+        }
+        val sc = ScrollView(this)
+        sc.addView(col)
+        contentHost.addView(sc)
+    }
+
+    private fun showPage(i: Int) {
+        lastPage = i
+        statusViews.clear()
+        contentHost.removeAllViews()
+        if (wide) highlightNav(i)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(px(if (wide) 32 else 20), px(if (wide) 28 else 16), px(if (wide) 32 else 20), px(32))
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        if (!wide) {
+            val back = TextView(this)
+            back.text = "←"
+            back.textSize = 28f
+            back.setTextColor(cText)
+            back.setPadding(0, 0, px(16), 0)
+            back.setOnClickListener { showMenu() }
+            top.addView(back)
+        }
+        val ht = LinearLayout(this)
+        ht.orientation = LinearLayout.VERTICAL
+        val title = TextView(this)
+        title.text = pages[i].title
+        title.textSize = 28f
+        title.setTextColor(cText)
+        title.setTypeface(title.typeface, android.graphics.Typeface.BOLD)
+        ht.addView(title)
+        ht.addView(muted(pages[i].sub))
+        top.addView(ht)
+        col.addView(top)
+        col.addView(View(this), LinearLayout.LayoutParams(1, px(14)))
+
+        when (i) {
+            0 -> pageHome(col)
+            1 -> pagePlayback(col)
+            2 -> pageVoices(col)
+            3 -> pageTranslation(col)
+            4 -> pagePron(col)
+            5 -> pageOcr(col)
+            else -> pageAccess(col)
+        }
+        val sc = ScrollView(this)
+        sc.addView(col)
+        contentHost.addView(sc)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!wide && lastPage in pages.indices) showMenu() else super.onBackPressed()
+    }
+
+    private fun refreshStatus() {
+        val on = ReaderService.instance != null
+        for (tv in statusViews) {
+            tv.text = if (on) {
+                "● Reader is ON"
+            } else {
+                "○ Reader is OFF — enable \"Screen Reader\" under Installed apps in Accessibility settings."
+            }
+            tv.setTextColor(if (on) 0xFF81C995.toInt() else 0xFFF6AD55.toInt())
+        }
+    }
+
+    // ---------------------------------------------------------------- pages
+
+    private fun openAccessibilitySettings() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+
+    private fun openAppInfo() = startActivity(
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+    )
+
+    private fun turnOff() {
+        val svc = ReaderService.instance
+        if (svc != null) {
+            svc.shutDown()
+            contentHost.postDelayed({ refreshStatus() }, 800)
+        } else {
+            android.widget.Toast.makeText(this, "The reader is already off", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun pageHome(col: LinearLayout) {
+        val c = card(col, "Reader status")
+        val st = TextView(this)
+        st.textSize = 16f
+        st.setPadding(0, px(6), 0, px(10))
+        statusViews.add(st)
+        c.addView(st)
+        refreshStatus()
+        c.addView(primaryButton("1. Open Accessibility settings") { openAccessibilitySettings() })
+
+        val how = card(col, "How to use")
+        how.addView(
+            muted(
+                "Open any app, then use the floating bar:\n" +
+                    "▶/⏸  play and pause\n" +
+                    "⏮ ⏭  previous and next sentence\n" +
+                    "↻  read this screen from the start\n" +
+                    "OCR  read a picture or scan\n" +
+                    "Tr  translation on/off\n" +
+                    "Tap  tap a sentence to read from there, long-press a word to add a pronunciation\n" +
+                    "Area  read only a box you draw\n" +
+                    "Zz  sleep timer\n" +
+                    "■  stop     ✕  hide the bar     −/+  shrink or expand it\n" +
+                    "Drag the ⋮⋮ handle to move the bar.",
                 14f
             )
         )
+        val ver = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (e: Exception) {
+            ""
+        }
+        col.addView(muted("Screen Reader  ·  version $ver"))
+    }
 
-        col.addView(button("1. Open Accessibility settings") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-        col.addView(button("Turn the reader off completely") {
-            val svc = ReaderService.instance
-            if (svc != null) {
-                svc.shutDown()
-                status.postDelayed({ onResume() }, 800)
-            } else {
-                android.widget.Toast.makeText(this, "The reader is already off", android.widget.Toast.LENGTH_SHORT).show()
-            }
-        })
-        col.addView(button("If the switch is greyed out: allow restricted settings") {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-            )
-        })
-
-        val autoSwitch = Switch(this)
-        autoSwitch.text = "Auto-scroll while reading"
-        autoSwitch.setTextColor(0xFFE8EAED.toInt())
-        autoSwitch.isChecked = Prefs.autoScroll(this)
-        autoSwitch.setOnCheckedChangeListener { _, v -> Prefs.setAutoScroll(this, v) }
-        autoSwitch.setPadding(0, px(14), 0, px(6))
-        col.addView(autoSwitch)
-
-        val barSwitch = Switch(this)
-        barSwitch.text = "Show floating bar"
-        barSwitch.setTextColor(0xFFE8EAED.toInt())
-        barSwitch.isChecked = Prefs.showOverlay(this)
-        barSwitch.setOnCheckedChangeListener { _, v -> Prefs.setShowOverlay(this, v) }
-        barSwitch.setPadding(0, px(6), 0, px(6))
-        col.addView(barSwitch)
-
-        val hlSwitch = Switch(this)
-        hlSwitch.text = "Highlight the text being read"
-        hlSwitch.setTextColor(0xFFE8EAED.toInt())
-        hlSwitch.isChecked = Prefs.highlight(this)
-        hlSwitch.setOnCheckedChangeListener { _, v -> Prefs.setHighlight(this, v) }
-        hlSwitch.setPadding(0, px(6), 0, px(6))
-        col.addView(hlSwitch)
-
-        val junkSwitch = Switch(this)
-        junkSwitch.text = "Skip menus, buttons and toolbars"
-        junkSwitch.setTextColor(0xFFE8EAED.toInt())
-        junkSwitch.isChecked = Prefs.skipJunk(this)
-        junkSwitch.setOnCheckedChangeListener { _, v -> Prefs.setSkipJunk(this, v) }
-        junkSwitch.setPadding(0, px(6), 0, px(6))
-        col.addView(junkSwitch)
-
-        val dodgeSwitch = Switch(this)
-        dodgeSwitch.text = "Move the bar off the sentence being read"
-        dodgeSwitch.setTextColor(0xFFE8EAED.toInt())
-        dodgeSwitch.isChecked = Prefs.dodgeHighlight(this)
-        dodgeSwitch.setOnCheckedChangeListener { _, v -> Prefs.setDodgeHighlight(this, v) }
-        dodgeSwitch.setPadding(0, px(6), 0, px(6))
-        col.addView(dodgeSwitch)
-
-        val rateLabel = label("", 16f)
+    private fun pagePlayback(col: LinearLayout) {
+        val c = card(col, "Reading")
+        val rateRow = LinearLayout(this)
+        rateRow.orientation = LinearLayout.HORIZONTAL
+        rateRow.gravity = Gravity.CENTER_VERTICAL
+        val rl = TextView(this)
+        rl.text = "Reading speed"
+        rl.textSize = 16f
+        rl.setTextColor(cText)
+        rateRow.addView(rl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val rateLabel = TextView(this)
+        rateLabel.textSize = 16f
+        rateLabel.setTextColor(cAccent)
         val rateNow = Prefs.rate(this)
-        rateLabel.text = "Speed: " + String.format(Locale.US, "%.2f", rateNow) + "×"
-        col.addView(rateLabel)
+        rateLabel.text = String.format(Locale.US, "%.2f", rateNow) + "×"
+        rateRow.addView(rateLabel)
+        rateRow.setPadding(0, px(8), 0, 0)
+        c.addView(rateRow)
         val seek = SeekBar(this)
         seek.max = 150
         seek.progress = ((rateNow - 0.5f) * 100).toInt().coerceIn(0, 150)
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                 val r = 0.5f + p / 100f
-                rateLabel.text = "Speed: " + String.format(Locale.US, "%.2f", r) + "×"
+                rateLabel.text = String.format(Locale.US, "%.2f", r) + "×"
                 if (fromUser) Prefs.setRate(this@MainActivity, r)
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
-        col.addView(seek)
+        c.addView(seek)
+        switchRow(c, "Auto-scroll", "Scroll the page while reading", Prefs.autoScroll(this)) { Prefs.setAutoScroll(this, it) }
+        switchRow(c, "Highlight spoken text", "Mark the sentence being read", Prefs.highlight(this)) { Prefs.setHighlight(this, it) }
+        switchRow(c, "Skip menus, buttons and toolbars", "Read only the page content", Prefs.skipJunk(this)) { Prefs.setSkipJunk(this, it) }
 
-        col.addView(label("Voices", 22f))
-        col.addView(
-            label(
-                "Download a natural voice once (over Wi-Fi). It then works offline and is used " +
-                    "automatically. Kokoro is the most natural English voice but is a large download " +
-                    "and a little slower to start each sentence.",
-                14f
-            )
-        )
-        for (d in NeuralVoices.all) addVoiceRow(col, d)
+        val m = card(col, "Reading mode", "Original only, translation only, or the original followed by its translation.")
+        modeChips(m)
+    }
 
-        col.addView(label("Images and scans (OCR)", 22f))
-        col.addView(
-            label(
-                "For pages that are pictures or scanned PDFs. Download the reading data once " +
-                    "(about 6 MB), then tap OCR on the floating bar.",
-                14f
-            )
-        )
-        ocrStatus = label("", 14f)
-        col.addView(ocrStatus)
-        ocrButton = button("") { onOcrButton() }
-        col.addView(ocrButton)
-        refreshOcr()
-
-        col.addView(label("Pronunciation", 22f))
-        col.addView(
-            label(
-                "Fix words the voice gets wrong. Enter the word and how it should sound. For the natural " +
-                    "Arabic voice, type the word with full diacritics. You can also turn on Tap on the " +
-                    "floating bar and long-press a word on screen to add it here.",
-                14f
-            )
-        )
-        pronList = LinearLayout(this)
-        pronList.orientation = LinearLayout.VERTICAL
-        col.addView(pronList)
-        col.addView(button("Add a word") { showPronDialog(null, "", "", "") })
-        val pronRow = LinearLayout(this)
-        pronRow.orientation = LinearLayout.HORIZONTAL
-        pronRow.addView(
-            button("Export list") { exportPron() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        pronRow.addView(
-            button("Import list") { importPron() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        col.addView(pronRow)
-        refreshPron()
-
-        col.addView(label("Translation", 22f))
-        col.addView(
-            label(
-                "Reads each sentence, then its translation: Arabic to English and English to Arabic. " +
-                    "You can also switch it on with the Tr button on the floating bar.",
-                14f
-            )
-        )
-        val trSwitch = Switch(this)
-        trSwitch.text = "Translate while reading"
-        trSwitch.setTextColor(0xFFE8EAED.toInt())
-        trSwitch.isChecked = Prefs.translate(this)
-        trSwitch.setOnCheckedChangeListener { _, v -> Prefs.setTranslate(this, v) }
-        trSwitch.setPadding(0, px(8), 0, px(6))
-        col.addView(trSwitch)
-        trStatus = label("", 14f)
-        col.addView(trStatus)
-        trButton = button("Download translation data") { onTranslateDownload() }
-        col.addView(trButton)
-        col.addView(
-            label(
-                "Optional: a DeepL API key gives better quality. Leave it empty to use the offline translation.",
-                14f
-            )
-        )
-        val keyEdit = EditText(this)
-        keyEdit.hint = "DeepL API key (optional)"
-        keyEdit.setTextColor(0xFFE8EAED.toInt())
-        keyEdit.setHintTextColor(0xFF9AA0A6.toInt())
-        keyEdit.inputType = android.text.InputType.TYPE_CLASS_TEXT or
-            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        keyEdit.setText(Prefs.deeplKey(this) ?: "")
-        keyEdit.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) {
-                val v = s?.toString()?.trim()
-                Prefs.setDeeplKey(this@MainActivity, if (v.isNullOrEmpty()) null else v)
+    /** Original / Translation / Bilingual chooser. */
+    private fun modeChips(parent: LinearLayout) {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val names = listOf("Original", "Translation", "Bilingual")
+        val chips = ArrayList<TextView>()
+        fun current(): Int =
+            if (!Prefs.translate(this)) 0 else if (Prefs.trOnly(this)) 1 else 2
+        fun paint() {
+            val cur = current()
+            for (k in chips.indices) {
+                chips[k].background = if (k == cur) accentBg(22) else rounded(0xFF1F1F38.toInt(), 22, cStroke)
             }
+        }
+        for (k in names.indices) {
+            val tv = TextView(this)
+            tv.text = names[k]
+            tv.textSize = 15f
+            tv.gravity = Gravity.CENTER
+            tv.setTextColor(cText)
+            tv.setPadding(px(10), px(12), px(10), px(12))
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(px(3), px(8), px(3), px(4))
+            tv.layoutParams = lp
+            tv.setOnClickListener {
+                when (k) {
+                    0 -> Prefs.setTranslate(this, false)
+                    1 -> {
+                        Prefs.setTranslate(this, true)
+                        Prefs.setTrOnly(this, true)
+                    }
+                    else -> {
+                        Prefs.setTranslate(this, true)
+                        Prefs.setTrOnly(this, false)
+                    }
+                }
+                paint()
+            }
+            chips.add(tv)
+            row.addView(tv)
+        }
+        parent.addView(row)
+        paint()
+    }
 
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-        })
-        col.addView(keyEdit)
-        refreshTranslate()
+    private fun pageVoices(col: LinearLayout) {
+        val intro = card(
+            col, "Natural voices",
+            "Download a natural voice once (over Wi-Fi). It then works offline and is used automatically. " +
+                "Kokoro is the most natural English voice but is a large download and a little slower " +
+                "to start each sentence."
+        )
+        for (d in NeuralVoices.all) {
+            val c = card(col)
+            addVoiceRow(c, d)
+        }
 
         // Everything about the built-in system voices lives in this collapsed section.
+        val advCard = card(col)
         val adv = LinearLayout(this)
         adv.orientation = LinearLayout.VERTICAL
         adv.visibility = View.GONE
@@ -253,18 +594,11 @@ class MainActivity : Activity() {
             adv.visibility = if (open) View.VISIBLE else View.GONE
             advButton.text = if (open) "Advanced: system voices  ▴" else "Advanced: system voices  ▾"
         }
-        col.addView(advButton)
-        col.addView(adv)
+        advCard.addView(advButton)
+        advCard.addView(adv)
 
-        val neuralSwitch = Switch(this)
-        neuralSwitch.text = "Use natural voices when downloaded"
-        neuralSwitch.setTextColor(0xFFE8EAED.toInt())
-        neuralSwitch.isChecked = Prefs.neural(this)
-        neuralSwitch.setOnCheckedChangeListener { _, v -> Prefs.setNeural(this, v) }
-        neuralSwitch.setPadding(0, px(10), 0, px(6))
-        adv.addView(neuralSwitch)
-
-        adv.addView(label("System voices are used when a natural voice isn't installed.", 14f))
+        switchRow(adv, "Use natural voices when downloaded", null, Prefs.neural(this)) { Prefs.setNeural(this, it) }
+        adv.addView(muted("System voices are used when a natural voice isn't installed."))
         adv.addView(label("English system voice"))
         enSpinner = Spinner(this)
         adv.addView(enSpinner)
@@ -278,13 +612,8 @@ class MainActivity : Activity() {
         arHint.visibility = View.GONE
         adv.addView(arHint)
         adv.addView(button("Test Arabic system voice") { test("ar", true) })
-
         adv.addView(
-            label(
-                "System voices come from the phone's voice engine. Google Speech Services usually " +
-                    "sounds best.",
-                14f
-            )
+            muted("System voices come from the phone's voice engine. Google Speech Services usually sounds best.")
         )
         adv.addView(button("Voice engine settings") {
             try {
@@ -293,36 +622,111 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
             }
         })
+        if (ttsReady) populateVoices()
+    }
 
-        val scroll = ScrollView(this)
-        scroll.addView(col)
-        setContentView(scroll)
+    private fun pageTranslation(col: LinearLayout) {
+        val m = card(
+            col, "Reading mode",
+            "Arabic is translated to English and English to Arabic. You can also switch translation " +
+                "on or off with the Tr button on the floating bar."
+        )
+        modeChips(m)
 
-        // Android 13+ needs permission to show the lock-screen / notification controls.
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        val d = card(col, "Offline translation")
+        trStatus = muted("", 14f)
+        d.addView(trStatus)
+        trButton = button("Download translation data") { onTranslateDownload() }
+        d.addView(trButton)
+        refreshTranslate()
+
+        val k = card(
+            col, "DeepL (optional)",
+            "A DeepL API key gives better quality. Leave it empty to use the offline translation."
+        )
+        val keyEdit = EditText(this)
+        keyEdit.hint = "DeepL API key (optional)"
+        keyEdit.setTextColor(cText)
+        keyEdit.setHintTextColor(cMuted)
+        keyEdit.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        keyEdit.setText(Prefs.deeplKey(this) ?: "")
+        keyEdit.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val v = s?.toString()?.trim()
+                Prefs.setDeeplKey(this@MainActivity, if (v.isNullOrEmpty()) null else v)
+            }
+
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        k.addView(keyEdit)
+    }
+
+    private fun pagePron(col: LinearLayout) {
+        val c = card(
+            col, "Fix words the voice gets wrong",
+            "Enter the word and how it should sound. For the natural Arabic voice, type the word with " +
+                "full diacritics. You can also turn on Tap on the floating bar and long-press a word on " +
+                "screen to add it here."
+        )
+        pronList = LinearLayout(this)
+        pronList.orientation = LinearLayout.VERTICAL
+        c.addView(pronList)
+        c.addView(primaryButton("Add a word") { showPronDialog(null, "", "", "") })
+        val pronRow = LinearLayout(this)
+        pronRow.orientation = LinearLayout.HORIZONTAL
+        pronRow.addView(
+            button("Export list") { exportPron() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        pronRow.addView(
+            button("Import list") { importPron() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        c.addView(pronRow)
+        refreshPron()
+    }
+
+    private fun pageOcr(col: LinearLayout) {
+        val c = card(
+            col, "Images and scans",
+            "For pages that are pictures or scanned PDFs. Download the reading data once (about 6 MB), " +
+                "then tap OCR on the floating bar."
+        )
+        ocrStatus = muted("", 14f)
+        c.addView(ocrStatus)
+        ocrButton = button("") { onOcrButton() }
+        c.addView(ocrButton)
+        refreshOcr()
+    }
+
+    private fun pageAccess(col: LinearLayout) {
+        val bar = card(col, "Floating bar")
+        switchRow(bar, "Show floating bar", "The play/pause bar over other apps", Prefs.showOverlay(this)) {
+            Prefs.setShowOverlay(this, it)
         }
-
-        tts = TextToSpeech(this) { ok -> if (ok == TextToSpeech.SUCCESS) runOnUiThread { populateVoices() } }
+        switchRow(bar, "Move the bar off the sentence being read", null, Prefs.dodgeHighlight(this)) {
+            Prefs.setDodgeHighlight(this, it)
+        }
+        val perm = card(col, "Permissions")
+        perm.addView(primaryButton("1. Open Accessibility settings") { openAccessibilitySettings() })
+        perm.addView(button("If the switch is greyed out: allow restricted settings") { openAppInfo() })
+        val off = card(col, "Turn off", "Switches the reader off completely. Turn it on again in Accessibility settings.")
+        off.addView(button("Turn the reader off completely") { turnOff() })
     }
 
     override fun onResume() {
         super.onResume()
-        val on = ReaderService.instance != null
-        status.text = if (on) {
-            "● Reader is ON"
-        } else {
-            "○ Reader is OFF — enable \"Screen Reader\" under Installed apps in Accessibility settings."
-        }
-        status.setTextColor(if (on) 0xFF81C995.toInt() else 0xFFF6AD55.toInt())
+        refreshStatus()
         ReaderService.instance?.checkEngineChange()
         val sp = Prefs.sp(this)
         if (sp.getBoolean("pendingAdd", false)) {
             val w = sp.getString("pendingWord", "") ?: ""
             sp.edit().putBoolean("pendingAdd", false).remove("pendingWord").apply()
+            if (lastPage != 4) {
+                if (wide) showPage(4) else showPage(4)
+            }
             showPronDialog(null, w, "", "")
         }
     }
@@ -475,6 +879,7 @@ class MainActivity : Activity() {
     }
 
     private fun populateVoices() {
+        if (!::enSpinner.isInitialized || !::arSpinner.isInitialized || !::arHint.isInitialized) return
         fill(enSpinner, voicesFor("en"), "en")
         val ar = voicesFor("ar")
         fill(arSpinner, ar, "ar")
