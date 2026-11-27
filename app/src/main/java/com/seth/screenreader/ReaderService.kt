@@ -227,8 +227,10 @@ class ReaderService : AccessibilityService() {
         if (e == null) return
         if (e.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             scheduleDodge()
+            if (area != null) scheduleAreaCheck()
             return
         }
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && area != null) scheduleAreaCheck()
         if (state == State.IDLE) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
@@ -1294,7 +1296,33 @@ class ReaderService : AccessibilityService() {
         }
     }
 
+    private var areaPkg: String? = null
+    private val areaCheck = Runnable {
+        if (area == null) return@Runnable
+        val pkg = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (e: Exception) {
+            null
+        }
+        if (pkg != null && pkg != areaPkg && pkg != packageName && !pkg.startsWith("com.android.systemui")) {
+            area = null
+            areaDraw = false
+            applyMode()
+            toast("Area cleared (you left that app)")
+        }
+    }
+
+    private fun scheduleAreaCheck() {
+        handler.removeCallbacks(areaCheck)
+        handler.postDelayed(areaCheck, 600)
+    }
+
     private fun onAreaChosen(r: RectF) {
+        areaPkg = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (e: Exception) {
+            null
+        }
         area = r
         areaDraw = false
         applyMode()

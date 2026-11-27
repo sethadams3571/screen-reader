@@ -572,16 +572,23 @@ class MainActivity : Activity() {
     }
 
     private fun pageVoices(col: LinearLayout) {
-        val intro = card(
-            col, "Natural voices",
-            "Download a natural voice once (over Wi-Fi). It then works offline and is used automatically. " +
-                "Kokoro is the most natural English voice but is a large download and a little slower " +
-                "to start each sentence."
+        val intro = card(col, "Voices in use", "These voices are read aloud right now.")
+        val sum = TextView(this)
+        sum.textSize = 16f
+        sum.setTextColor(cText)
+        sum.setPadding(0, px(4), 0, px(4))
+        voiceSummary = sum
+        intro.addView(sum)
+        intro.addView(
+            muted(
+                "Download a natural voice once (over Wi-Fi). It then works offline. Kokoro is the most " +
+                    "natural English voice but is a large download and a little slower to start each sentence."
+            )
         )
-        for (d in NeuralVoices.all) {
-            val c = card(col)
-            addVoiceRow(c, d)
-        }
+        col.addView(label("English", 20f))
+        for (d in NeuralVoices.all.filter { it.lang == "en" }) addVoiceRow(card(col), d)
+        col.addView(label("Arabic", 20f))
+        for (d in NeuralVoices.all.filter { it.lang == "ar" }) addVoiceRow(card(col), d)
 
         // Everything about the built-in system voices lives in this collapsed section.
         val advCard = card(col)
@@ -622,6 +629,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
             }
         })
+        refreshAllVoices()
         if (ttsReady) populateVoices()
     }
 
@@ -974,8 +982,32 @@ class MainActivity : Activity() {
     private val neuralEngine by lazy { NeuralEngine(applicationContext) }
     private val voiceStatus = HashMap<String, TextView>()
     private val voiceButton = HashMap<String, Button>()
+    private val voiceUse = HashMap<String, Button>()
+    private val voiceCard = HashMap<String, LinearLayout>()
+    private var voiceSummary: TextView? = null
+
+    private fun isActive(d: NeuralVoices.Def): Boolean =
+        Prefs.neural(this) && NeuralVoices.installed(this, d) && NeuralVoices.active(this, d.lang).dir == d.dir
+
+    private fun speakerLabel(n: String): String {
+        val accent = if (n.startsWith("b")) "British" else "American"
+        val sex = if (n.length > 1 && n[1] == 'f') "female" else "male"
+        val who = if (n.contains('_')) n.substringAfter('_').replaceFirstChar { it.uppercase() } else "Default"
+        return who + " – " + accent + " " + sex
+    }
+
+    private fun activeName(lang: String): String {
+        val d = NeuralVoices.active(this, lang)
+        if (!Prefs.neural(this) || !NeuralVoices.installed(this, d)) return "System voice"
+        if (d.kind == "kokoro") {
+            val sp = NeuralVoices.kokoroSpeakers
+            return "Kokoro – " + speakerLabel(sp[Prefs.kokoroSid(this).coerceIn(0, sp.size - 1)])
+        }
+        return d.label
+    }
 
     private fun addVoiceRow(col: LinearLayout, d: NeuralVoices.Def) {
+        voiceCard[d.dir] = col
         col.addView(label(d.label, 18f))
         val st = label("", 14f)
         st.setPadding(0, 0, 0, px(4))
@@ -989,15 +1021,13 @@ class MainActivity : Activity() {
         row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f))
         row.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(row)
+        val useBtn = primaryButton("Use this voice for English") {
+            Prefs.setEnVoice(this, if (d.kind == "kokoro") "kokoro" else "lessac")
+            refreshAllVoices()
+        }
+        voiceUse[d.dir] = useBtn
+        col.addView(useBtn)
         if (d.kind == "kokoro") {
-            val sw = Switch(this)
-            sw.text = "Use Kokoro for English"
-            sw.setTextColor(0xFFE8EAED.toInt())
-            sw.isChecked = Prefs.enVoice(this) == "kokoro"
-            sw.setOnCheckedChangeListener { _, v -> Prefs.setEnVoice(this, if (v) "kokoro" else "lessac") }
-            sw.setPadding(0, px(6), 0, px(6))
-            kokoroSwitch = sw
-            col.addView(sw)
             col.addView(label("Kokoro voice", 14f))
             val sp = Spinner(this)
             sp.adapter = ArrayAdapter(
@@ -1008,6 +1038,7 @@ class MainActivity : Activity() {
             sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, position: Int, id: Long) {
                     Prefs.setKokoroSid(this@MainActivity, position)
+                    refreshAllVoices()
                 }
 
                 override fun onNothingSelected(p: AdapterView<*>?) {}
@@ -1017,20 +1048,24 @@ class MainActivity : Activity() {
         refreshVoice(d)
     }
 
-    private var kokoroSwitch: Switch? = null
-
-    private fun speakerLabel(n: String): String {
-        val accent = if (n.startsWith("b")) "British" else "American"
-        val sex = if (n.length > 1 && n[1] == 'f') "female" else "male"
-        val who = if (n.contains('_')) n.substringAfter('_').replaceFirstChar { it.uppercase() } else "Default"
-        return who + " – " + accent + " " + sex
+    private fun refreshAllVoices() {
+        for (d in NeuralVoices.all) refreshVoice(d)
+        voiceSummary?.text = "English:  " + activeName("en") + "\nArabic:  " + activeName("ar")
     }
 
     private fun refreshVoice(d: NeuralVoices.Def) {
         val inst = NeuralVoices.installed(this, d)
+        val active = isActive(d)
         voiceStatus[d.dir]?.text =
-            if (inst) "✓ Installed"
+            if (inst) (if (active) "✓ Installed   ●  IN USE" else "✓ Installed")
             else "Not downloaded yet (about ${d.sizeMb} MB)."
+        voiceStatus[d.dir]?.setTextColor(if (active) 0xFF81C995.toInt() else cMuted)
+        voiceUse[d.dir]?.visibility = if (inst && !active && d.lang == "en") View.VISIBLE else View.GONE
+        voiceCard[d.dir]?.background = GradientDrawable().also {
+            it.setColor(cCard)
+            it.cornerRadius = 20 * density
+            it.setStroke(if (active) px(2) else px(1), if (active) cAccent else cStroke)
+        }
         val btn = voiceButton[d.dir] ?: return
         btn.text = if (inst) "Remove voice" else "Download natural voice"
         btn.isEnabled = true
@@ -1039,11 +1074,8 @@ class MainActivity : Activity() {
     private fun onVoiceButton(d: NeuralVoices.Def) {
         if (NeuralVoices.installed(this, d)) {
             NeuralVoices.delete(this, d)
-            if (d.kind == "kokoro") {
-                Prefs.setEnVoice(this, "lessac")
-                kokoroSwitch?.isChecked = false
-            }
-            refreshVoice(d)
+            if (d.kind == "kokoro") Prefs.setEnVoice(this, "lessac")
+            refreshAllVoices()
             return
         }
         val btn = voiceButton[d.dir] ?: return
@@ -1052,13 +1084,9 @@ class MainActivity : Activity() {
         Thread {
             val err = NeuralVoices.download(this, d) { p -> runOnUiThread { btn.text = "Downloading… $p%" } }
             runOnUiThread {
-                refreshVoice(d)
-                if (err != null) {
-                    voiceStatus[d.dir]?.text = "✗ " + err
-                } else if (d.kind == "kokoro") {
-                    Prefs.setEnVoice(this, "kokoro")
-                    kokoroSwitch?.isChecked = true
-                }
+                if (err == null && d.kind == "kokoro") Prefs.setEnVoice(this, "kokoro")
+                refreshAllVoices()
+                if (err != null) voiceStatus[d.dir]?.text = "✗ " + err
             }
         }.start()
     }
