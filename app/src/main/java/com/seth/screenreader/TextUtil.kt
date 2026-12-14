@@ -23,53 +23,109 @@ object TextUtil {
 
 
     /**
-     * Split mixed-script text into consecutive Arabic and English speech runs.
-     * Whitespace and punctuation stay attached to the surrounding run, so the
-     * spoken text remains in its original order without losing separators.
+     * Split mixed text into consecutive Arabic, transliterated-Arabic and English runs.
+     * Transliteration is detected conservatively from scholarly Arabic characters so
+     * ordinary English words are not accidentally sent to the Arabic voice.
      */
     fun splitLanguageRuns(text: String): List<Pair<String, String>> {
         if (text.isEmpty()) return emptyList()
         val out = ArrayList<Pair<String, String>>()
+        // Keep every separator exactly as supplied; classify each non-space token.
+        val pieces = Regex("\\s+|[^\\s]+")
+        val tokens = pieces.findAll(text).map { it.value }.toList()
+        val translit = tokens.indices.filter { isArabicTransliteration(tokens[it]) }
+        val translitIndices = translit.toMutableSet()
+        // A Latin-script passage with scholarly markers is normally one continuous
+        // transliteration. Include the unmarked Arabic words between its first and
+        // last marked tokens (for example, "wa-law annahum idh").
+        if (translit.isNotEmpty()) {
+            for (i in translit.first()..translit.last()) {
+                if (!tokens[i].all { it.isWhitespace() }) translitIndices.add(i)
+            }
+        }
         var currentLang: String? = null
         val current = StringBuilder()
-        var pendingNeutral = StringBuilder()
-
-        fun flush() {
-            if (current.isNotEmpty()) {
-                out.add(current.toString() to (currentLang ?: "en"))
-                current.setLength(0)
-            }
-        }
-
-        for (ch in text) {
-            val lang = when {
-                isArabicChar(ch) -> "ar"
-                ch.isLetter() -> "en"
-                else -> null
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            val lang = if (token.all { it.isWhitespace() }) null else when {
+                token.any { isArabicChar(it) } -> "ar"
+                i in translitIndices -> "ar-latn"
+                else -> "en"
             }
             if (lang == null) {
-                if (current.isEmpty()) pendingNeutral.append(ch) else current.append(ch)
+                current.append(token)
                 continue
             }
-            if (currentLang == null) {
-                current.append(pendingNeutral)
-                pendingNeutral.setLength(0)
-                currentLang = lang
-            } else if (lang != currentLang) {
-                // Keep intervening spaces/punctuation with the preceding run.
-                current.append(pendingNeutral)
-                pendingNeutral.setLength(0)
-                flush()
-                currentLang = lang
-            } else if (pendingNeutral.isNotEmpty()) {
-                current.append(pendingNeutral)
-                pendingNeutral.setLength(0)
+            if (currentLang != null && currentLang != lang) {
+                out.add(current.toString() to currentLang)
+                current.setLength(0)
             }
-            current.append(ch)
+            currentLang = lang
+            current.append(token)
         }
-        if (pendingNeutral.isNotEmpty()) current.append(pendingNeutral)
-        flush()
+        if (current.isNotEmpty()) out.add(current.toString() to (currentLang ?: "en"))
         return out
+    }
+
+    private fun isArabicTransliteration(token: String): Boolean {
+        // These characters are distinctive in scholarly Arabic transliteration.
+        val markers = "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ"
+        return token.any { it in markers }
+    }
+
+    /** Convert marked Latin Arabic transliteration to vocalized Arabic for TTS only. */
+    fun transliterationToArabic(input: String): String {
+        val out = StringBuilder()
+        var i = 0
+        val text = input
+        fun isVowel(c: Char) = c == 'a' || c == 'i' || c == 'u' || c == 'ā' || c == 'ī' || c == 'ū'
+        fun appendShortVowel(c: Char) {
+            when (c.lowercaseChar()) {
+                'a' -> out.append('َ')
+                'i' -> out.append('ِ')
+                'u' -> out.append('ُ')
+            }
+        }
+        fun isConsonant(c: Char): Boolean = c.lowercaseChar() in "btdṭjḥhḏrzsṣḍẓfqklmnwyʿʾġḫṯš" || c == '\''
+        while (i < text.length) {
+            val c = text[i]
+            val lower = c.lowercaseChar()
+            // Digraph consonants must be consumed before their first character.
+            val pair = if (i + 1 < text.length) text.substring(i, i + 2).lowercase() else ""
+            val mappedPair = when (pair) {
+                "th" -> 'ث'; "dh" -> 'ذ'; "sh" -> 'ش'; "kh" -> 'خ'; "gh" -> 'غ'
+                else -> null
+            }
+            if (mappedPair != null) {
+                out.append(mappedPair); i += 2; continue
+            }
+            val mapped = when (lower) {
+                'b' -> 'ب'; 't' -> 'ت'; 'ṭ' -> 'ط'; 'j' -> 'ج'; 'ḥ' -> 'ح'; 'h' -> 'ه'
+                'd' -> 'د'; 'ḏ' -> 'ذ'; 'r' -> 'ر'; 'z' -> 'ز'; 's' -> 'س'; 'ṣ' -> 'ص'
+                'ḍ' -> 'ض'; 'ẓ' -> 'ظ'; 'f' -> 'ف'; 'q' -> 'ق'; 'k' -> 'ك'; 'l' -> 'ل'
+                'm' -> 'م'; 'n' -> 'ن'; 'w' -> 'و'; 'y' -> 'ي'; 'ʿ' -> 'ع'; 'ʾ', '\'' , '’' -> 'ء'
+                'ġ' -> 'غ'; 'ḫ' -> 'خ'; 'ṯ' -> 'ث'; 'š' -> 'ش'
+                else -> null
+            }
+            if (mapped != null) {
+                out.append(mapped)
+                // A doubled consonant is represented with shadda.
+                if (i + 1 < text.length && text[i + 1].lowercaseChar() == lower && lower.isLetter()) {
+                    out.append('ّ'); i++
+                } else if (i + 1 >= text.length || isConsonant(text[i + 1]) || text[i + 1].isWhitespace() || text[i + 1] in "-.,!?;:") {
+                    out.append('ْ')
+                }
+            } else when (c) {
+                'ā', 'Ā' -> out.append('ا')
+                'ī', 'Ī' -> out.append('ي')
+                'ū', 'Ū' -> out.append('و')
+                'a', 'i', 'u' -> appendShortVowel(c)
+                '-' -> { /* transliteration morpheme boundary: join in Arabic */ }
+                else -> out.append(c)
+            }
+            i++
+        }
+        return out.toString()
     }
 
     /** Key used to recognise a sentence that has already been queued. */

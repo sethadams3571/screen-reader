@@ -479,7 +479,8 @@ class ReaderService : AccessibilityService() {
 
     private fun applyVoice(lang: String): Boolean {
         val t = tts ?: return false
-        val wanted = Prefs.voice(this, lang)
+        val voiceLang = if (lang == "ar-latn") "ar" else lang
+        val wanted = Prefs.voice(this, voiceLang)
         val voice = if (wanted != null) {
             try {
                 t.voices?.firstOrNull { it.name == wanted }
@@ -490,7 +491,7 @@ class ReaderService : AccessibilityService() {
         val result = if (voice != null) {
             t.setVoice(voice)
         } else {
-            t.setLanguage(if (lang == "ar") Locale("ar") else Locale.US)
+            t.setLanguage(if (voiceLang == "ar") Locale("ar") else Locale.US)
         }
         return result >= 0
     }
@@ -558,7 +559,7 @@ class ReaderService : AccessibilityService() {
         }
         neuralMode = false
         if (!applyVoice(runLang)) {
-            if (runLang == "ar" && !arabicWarned) {
+            if ((runLang == "ar" || runLang == "ar-latn") && !arabicWarned) {
                 arabicWarned = true
                 toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
             }
@@ -571,7 +572,8 @@ class ReaderService : AccessibilityService() {
         val id = "u$gen"
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
-        tts?.speak(Pron.apply(this, text, runLang), TextToSpeech.QUEUE_FLUSH, null, id)
+        val speechText = if (runLang == "ar-latn") TextUtil.transliterationToArabic(text) else text
+        tts?.speak(Pron.apply(this, speechText, if (runLang == "ar-latn") "ar" else runLang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     private fun onRunDone() {
@@ -767,14 +769,20 @@ class ReaderService : AccessibilityService() {
         neural.stop()
     }
 
-    private fun useNeural(lang: String): Boolean =
-        Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.active(this, lang))
+    private fun useNeural(lang: String): Boolean {
+        val voiceLang = if (lang == "ar-latn") "ar" else lang
+        return Prefs.neural(this) && NeuralVoices.installed(this, NeuralVoices.active(this, voiceLang))
+    }
 
     /** What the voice is actually given: the sentence with the pronunciation rules applied. */
-    private fun spoken(s: Sentence): String = Pron.apply(this, s.text, s.lang)
+    private fun spoken(s: Sentence): String {
+        val text = if (s.lang == "ar-latn") TextUtil.transliterationToArabic(s.text) else s.text
+        return Pron.apply(this, text, if (s.lang == "ar-latn") "ar" else s.lang)
+    }
 
     private fun voiceTag(lang: String): String {
-        val d = NeuralVoices.active(this, lang)
+        val voiceLang = if (lang == "ar-latn") "ar" else lang
+        val d = NeuralVoices.active(this, voiceLang)
         return d.dir + (if (d.kind == "kokoro") Prefs.kokoroSid(this) else 0)
     }
 
@@ -786,7 +794,7 @@ class ReaderService : AccessibilityService() {
         inflight.add(key)
         val say = spoken(s)
         synthExec.execute {
-            val audio = neural.synth(s.lang, say, speed)
+            val audio = neural.synth(if (s.lang == "ar-latn") "ar" else s.lang, say, speed)
             handler.post {
                 inflight.remove(key)
                 if (audio != null) {
@@ -835,7 +843,8 @@ class ReaderService : AccessibilityService() {
         val id = "u$gen"
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
-        tts?.speak(Pron.apply(this, s.text, s.lang), TextToSpeech.QUEUE_FLUSH, null, id)
+        val speechText = if (s.lang == "ar-latn") TextUtil.transliterationToArabic(s.text) else s.text
+        tts?.speak(Pron.apply(this, speechText, if (s.lang == "ar-latn") "ar" else s.lang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     private fun startPlayback(key: String) {
