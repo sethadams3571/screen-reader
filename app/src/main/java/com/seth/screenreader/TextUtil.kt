@@ -16,7 +16,11 @@ object TextUtil {
         for (ch in s) {
             if (isArabicChar(ch)) ar++ else if (ch.isLetter()) other++
         }
-        return if (ar > other) "ar" else "en"
+        // Qur’an transliteration is Latin-script text, but semantically Arabic.
+        // Recognize scholarly transliteration here as Arabic so translation direction
+        // remains Arabic -> English instead of incorrectly requesting Arabic output.
+        val hasScholarlyArabicMarker = s.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
+        return if (ar > other || hasScholarlyArabicMarker) "ar" else "en"
     }
 
     private fun hasContent(s: String): Boolean = s.any { it.isLetterOrDigit() }
