@@ -478,6 +478,7 @@ class ReaderService : AccessibilityService() {
 
     private fun applyVoice(lang: String): Boolean {
         val t = tts ?: return false
+        val iso = if (lang == "ar") "ar" else "en"
         val wanted = Prefs.voice(this, lang)
         val voice = if (wanted != null) {
             try {
@@ -486,8 +487,20 @@ class ReaderService : AccessibilityService() {
                 null
             }
         } else null
-        val result = if (voice != null) {
-            t.setVoice(voice)
+        // No saved voice (or the saved one is gone): pick the first installed
+        // voice that matches the language. setLanguage alone may not override
+        // a voice pinned by an earlier setVoice call, which made Arabic text
+        // come out announced and spelled letter by letter.
+        val chosen = voice ?: try {
+            t.voices?.firstOrNull { v ->
+                v.locale?.language == iso &&
+                    v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
+            }
+        } catch (e: Exception) {
+            null
+        }
+        val result = if (chosen != null) {
+            t.setVoice(chosen)
         } else {
             t.setLanguage(if (lang == "ar") Locale("ar") else Locale.US)
         }

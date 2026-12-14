@@ -1,0 +1,58 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.seth.screenreader"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.seth.screenreader"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 2
+        versionName = "0.5"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    // Fixed debug key so every build can be installed over the previous one.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+// The build workflow passes the newest published OCR library version with -PtessVersion.
+val tessVersion = (project.findProperty("tessVersion") as String?) ?: "4.7.0"
+
+dependencies {
+    // Speech library, downloaded by the build workflow into app/libs.
+    implementation(files("libs/sherpa-onnx.aar"))
+    // Unpacks the voice downloads (tar.bz2).
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    // Reads text from screenshots (OCR) for images and scanned pages.
+    implementation("cz.adaptech.tesseract4android:tesseract4android:$tessVersion")
+    // Offline Arabic <-> English translation.
+    implementation("com.google.mlkit:translate:17.0.3")
+}
