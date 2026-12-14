@@ -84,6 +84,10 @@ class ReaderService : AccessibilityService() {
 
     // Resume support: how many characters of the current sentence were already spoken.
     private var baseOffset = 0
+    // Current sentence is spoken as consecutive script-specific runs.
+    private var speechRuns: List<Pair<String, String>> = emptyList()
+    private var speechRunIndex = 0
+    private var speechRunStart = 0
 
     @Volatile
     private var curOffset = 0
@@ -93,12 +97,6 @@ class ReaderService : AccessibilityService() {
     private var noNew = 0              // consecutive auto-scrolls that produced no new text
     private var lastPkg: String? = null
     private var arabicWarned = false
-
-    // Mixed Arabic/English sentences: the runs of the current sentence still to be
-    // spoken, each with its own voice. runBase is where those runs start inside the
-    // full spoken sentence, so highlighting and pause/resume stay in step.
-    private var pendingRuns: ArrayDeque<TextUtil.Run>? = null
-    private var runBase = 0
 
     private lateinit var wm: WindowManager
     private var overlay: View? = null
@@ -223,7 +221,7 @@ class ReaderService : AccessibilityService() {
         }
 
         override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-            if (utteranceId != null && utteranceId == currentId) curOffset = baseOffset + start
+            if (utteranceId != null && utteranceId == currentId) curOffset = speechRunStart + start
         }
     }
 
@@ -295,6 +293,9 @@ class ReaderService : AccessibilityService() {
         seen.clear()
         idx = 0
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         noNew = 0
         scrollPending = false
@@ -478,7 +479,6 @@ class ReaderService : AccessibilityService() {
 
     private fun applyVoice(lang: String): Boolean {
         val t = tts ?: return false
-        val iso = if (lang == "ar") "ar" else "en"
         val wanted = Prefs.voice(this, lang)
         val voice = if (wanted != null) {
             try {
@@ -487,20 +487,8 @@ class ReaderService : AccessibilityService() {
                 null
             }
         } else null
-        // No saved voice (or the saved one is gone): pick the first installed
-        // voice that matches the language. setLanguage alone may not override
-        // a voice pinned by an earlier setVoice call, which made Arabic text
-        // come out announced and spelled letter by letter.
-        val chosen = voice ?: try {
-            t.voices?.firstOrNull { v ->
-                v.locale?.language == iso &&
-                    v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
-            }
-        } catch (e: Exception) {
-            null
-        }
-        val result = if (chosen != null) {
-            t.setVoice(chosen)
+        val result = if (voice != null) {
+            t.setVoice(voice)
         } else {
             t.setLanguage(if (lang == "ar") Locale("ar") else Locale.US)
         }
@@ -532,84 +520,82 @@ class ReaderService : AccessibilityService() {
             return
         }
         val s = if (phase == 1) (transSentence ?: orig) else orig
-        if (useNeural(s.lang)) {
-            baseOffset = 0
-            curOffset = 0
-            gen++
-            currentId = "u$gen"
-            neuralMode = true
-            speakNeural(s)
-            updateHighlight()
-            if (idx == queue.size - 1) maybeAutoScroll()
-            return
+        if (speechRuns.isEmpty() || speechRunIndex !in speechRuns.indices) {
+            speechRuns = TextUtil.splitLanguageRuns(s.text)
+            speechRunIndex = 0
+            speechRunStart = 0
+            // On resume, find the run containing the saved sentence offset.
+            if (baseOffset > 0) {
+                var offset = 0
+                for (i in speechRuns.indices) {
+                    val length = speechRuns[i].first.length
+                    if (baseOffset < offset + length || i == speechRuns.lastIndex) {
+                        speechRunIndex = i
+                        speechRunStart = offset
+                        break
+                    }
+                    offset += length
+                }
+            }
         }
-        neuralMode = false
-        val say = spoken(s)
-        val start = if (baseOffset in 1 until say.length) baseOffset else {
-            baseOffset = 0
-            0
-        }
-        if (!speakRunsFrom(say, start)) {
-            // No voice could speak any part of this sentence: skip it.
-            phase = 0
-            transSentence = null
-            idx++
-            baseOffset = 0
-            handler.post { speakNext() }
-            return
-        }
+        speakCurrentRun(s)
         updateHighlight()
         if (idx == queue.size - 1) maybeAutoScroll()
     }
 
-    /**
-     * Speaks [say] (the spoken form of the current sentence) from character [start],
-     * splitting it into Arabic and English runs so each run is spoken with a matching
-     * voice. Returns false when no part of it could be spoken.
-     */
-    private fun speakRunsFrom(say: String, start: Int): Boolean {
-        runBase = start
-        val rest = if (start in 1 until say.length) say.substring(start) else say
-        pendingRuns = ArrayDeque(TextUtil.splitRuns(rest))
-        return speakNextRun()
+    private fun speakCurrentRun(sentence: Sentence) {
+        if (speechRunIndex !in speechRuns.indices) return
+        val (runText, runLang) = speechRuns[speechRunIndex]
+        val run = Sentence(runText, runLang)
+        val localOffset = (baseOffset - speechRunStart).coerceAtLeast(0)
+        curOffset = speechRunStart + localOffset
+        if (useNeural(runLang)) {
+            gen++
+            currentId = "u$gen"
+            neuralMode = true
+            speakNeural(run)
+            return
+        }
+        neuralMode = false
+        if (!applyVoice(runLang)) {
+            if (runLang == "ar" && !arabicWarned) {
+                arabicWarned = true
+                toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
+            }
+            // Skip only this run; the next run may have an available voice.
+            onRunDone()
+            return
+        }
+        val text = if (localOffset in 1 until runText.length) runText.substring(localOffset) else runText
+        gen++
+        val id = "u$gen"
+        currentId = id
+        tts?.setSpeechRate(Prefs.rate(this))
+        tts?.speak(Pron.apply(this, text, runLang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
-    /** Speaks the next pending run of the current sentence; false when none are left. */
-    private fun speakNextRun(): Boolean {
-        val runs = pendingRuns ?: return false
-        while (true) {
-            val run = runs.removeFirstOrNull()
-            if (run == null) {
-                pendingRuns = null
-                return false
+    private fun onRunDone() {
+        if (speechRunIndex < speechRuns.lastIndex) {
+            speechRunStart += speechRuns[speechRunIndex].first.length
+            speechRunIndex++
+            baseOffset = speechRunStart
+            speakCurrentRun(curSentence() ?: return)
+        } else {
+            speechRuns = emptyList()
+            speechRunIndex = 0
+            speechRunStart = 0
+            baseOffset = 0
+            if (phase == 0 && translateOn() && idx < queue.size) {
+                beginTranslationPhase()
+            } else {
+                advance()
             }
-            if (!applyVoice(run.lang)) {
-                if (run.lang == "ar" && !arabicWarned) {
-                    arabicWarned = true
-                    toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
-                }
-                continue
-            }
-            baseOffset = runBase + run.start
-            curOffset = baseOffset
-            gen++
-            val id = "u$gen"
-            currentId = id
-            tts?.setSpeechRate(Prefs.rate(this))
-            tts?.speak(run.text, TextToSpeech.QUEUE_FLUSH, null, id)
-            return true
         }
     }
 
     private fun onUtteranceDone(id: String?) {
         if (state != State.PLAYING || id == null || id != currentId) return
-        // More runs of this sentence are waiting: speak the next one.
-        if (speakNextRun()) return
-        if (phase == 0 && translateOn() && idx < queue.size) {
-            beginTranslationPhase()
-            return
-        }
-        advance()
+        onRunDone()
     }
 
     /** Move on to the next sentence of the page. */
@@ -620,6 +606,9 @@ class ReaderService : AccessibilityService() {
         idx++
         baseOffset = 0
         curOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         if (idx > 300) {
             queue.subList(0, 200).clear()
             idx -= 200
@@ -685,6 +674,9 @@ class ReaderService : AccessibilityService() {
         val s = queue[idx]
         val key = trKey(s)
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         val cached = trCache[key]
         when {
@@ -771,7 +763,6 @@ class ReaderService : AccessibilityService() {
     private fun stopSpeech() {
         tts?.stop()
         waitingKey = null
-        pendingRuns = null
         neuralMode = false
         neural.stop()
     }
@@ -827,17 +818,24 @@ class ReaderService : AccessibilityService() {
             waitingKey = null
             neuralMode = false
             Prefs.sp(this).edit().putBoolean("neuralFailed", true).apply()
-            val s = curSentence() ?: return
+            if (speechRunIndex !in speechRuns.indices) return
+            val run = speechRuns[speechRunIndex]
             toast("Natural voice failed, using the system voice")
-            speakSystemOnly(s)
+            speakSystemOnly(Sentence(run.first, run.second))
         }
     }
 
     private fun speakSystemOnly(s: Sentence) {
-        if (!speakRunsFrom(spoken(s), 0)) {
-            idx++
-            handler.post { speakNext() }
+        // Natural synthesis failed for this run; use the matching system voice.
+        if (!applyVoice(s.lang)) {
+            onRunDone()
+            return
         }
+        gen++
+        val id = "u$gen"
+        currentId = id
+        tts?.setSpeechRate(Prefs.rate(this))
+        tts?.speak(Pron.apply(this, s.text, s.lang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     private fun startPlayback(key: String) {
@@ -845,14 +843,6 @@ class ReaderService : AccessibilityService() {
         waitingKey = null
         val id = currentId ?: return
         neural.play(audio.samples, audio.rate) { handler.post { onUtteranceDone(id) } }
-        // Prepare the next sentence while this one plays, so there is no gap.
-        val next = queue.getOrNull(idx + 1)
-        if (next != null && useNeural(next.lang)) ensureSynth(next, Prefs.rate(this))
-        // Kokoro is slower to generate, so stay two sentences ahead.
-        val next2 = queue.getOrNull(idx + 2)
-        if (next2 != null && useNeural(next2.lang) &&
-            NeuralVoices.active(this, next2.lang).kind == "kokoro"
-        ) ensureSynth(next2, Prefs.rate(this))
     }
 
     private fun resumeNeural() {
@@ -871,6 +861,9 @@ class ReaderService : AccessibilityService() {
         seen.clear()
         idx = 0
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         noNew = 0
         scrollPending = false
@@ -915,6 +908,9 @@ class ReaderService : AccessibilityService() {
         if (queue.isEmpty()) return
         idx = (idx + delta).coerceIn(0, queue.size)
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         currentId = null
         stopSpeech()
@@ -1461,6 +1457,9 @@ class ReaderService : AccessibilityService() {
         if (i !in queue.indices) return
         idx = i
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         currentId = null
         stopSpeech()
@@ -1533,6 +1532,9 @@ class ReaderService : AccessibilityService() {
         seen.clear()
         idx = 0
         baseOffset = 0
+        speechRuns = emptyList()
+        speechRunIndex = 0
+        speechRunStart = 0
         curOffset = 0
         noNew = 0
         scrollPending = false
