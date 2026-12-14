@@ -28,44 +28,30 @@ object TextUtil {
 
     /**
      * Split mixed text into consecutive Arabic, transliterated-Arabic and English runs.
-     * Transliteration is detected conservatively from scholarly Arabic characters so
-     * ordinary English words are not accidentally sent to the Arabic voice.
+     * A Latin-only passage containing scholarly Arabic transliteration marks is treated
+     * as one transliteration passage, including ordinary unmarked words within it.
      */
     fun splitLanguageRuns(text: String): List<Pair<String, String>> {
         if (text.isEmpty()) return emptyList()
-
-        // A Latin-script passage containing scholarly Arabic transliteration markers
-        // is one transliteration passage, not a word-by-word mixture of English and
-        // Arabic. In particular, ordinary transliteration words such as "wa-law",
-        // "min", and "anfusakum" have no special marker and must stay with the
-        // marked words around them. Keep the complete passage in one Arabic-voice run.
-        val containsArabicScript = text.any { isArabicChar(it) }
-        val containsTransliterationMarker = text.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
-        if (!containsArabicScript && containsTransliterationMarker) {
-            return listOf(text to "ar-latn")
-        }
-
         val out = ArrayList<Pair<String, String>>()
         // Keep every separator exactly as supplied; classify each non-space token.
         val pieces = Regex("\\s+|[^\\s]+")
         val tokens = pieces.findAll(text).map { it.value }.toList()
-        val translit = tokens.indices.filter { isArabicTransliteration(tokens[it]) }
-        val translitIndices = translit.toMutableSet()
-        // A Latin-script passage with scholarly markers is normally one continuous
-        // transliteration. Include the unmarked Arabic words between its first and
-        // last marked tokens (for example, "wa-law annahum idh").
-        if (translit.isNotEmpty()) {
-            for (i in translit.first()..translit.last()) {
-                if (!tokens[i].all { it.isWhitespace() }) translitIndices.add(i)
-            }
-        }
+        // A transliteration section is a passage-level unit, not a collection of
+        // individually marked words. Qur'anic transliteration commonly has ordinary
+        // Latin words (e.g. "wa-law", "min", "lahum") between marked forms.
+        // If this text contains scholarly Arabic transliteration marks and no Arabic
+        // script, classify every non-space token in the passage as transliteration.
+        val hasScholarlyMarker = text.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
+        val containsArabicScript = text.any { isArabicChar(it) }
+        val wholePassageIsTransliteration = hasScholarlyMarker && !containsArabicScript
         var currentLang: String? = null
         val current = StringBuilder()
         for (i in tokens.indices) {
             val token = tokens[i]
             val lang = if (token.all { it.isWhitespace() }) null else when {
                 token.any { isArabicChar(it) } -> "ar"
-                i in translitIndices -> "ar-latn"
+                wholePassageIsTransliteration -> "ar-latn"
                 else -> "en"
             }
             if (lang == null) {
