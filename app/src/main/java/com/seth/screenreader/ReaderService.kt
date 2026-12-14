@@ -565,7 +565,7 @@ class ReaderService : AccessibilityService() {
     private fun speakNextRun(): Boolean {
         val runs = pendingRuns ?: return false
         while (true) {
-            val run = runs.pollFirst()
+            val run = runs.removeFirstOrNull()
             if (run == null) {
                 pendingRuns = null
                 return false
