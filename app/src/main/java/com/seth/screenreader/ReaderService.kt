@@ -522,7 +522,11 @@ class ReaderService : AccessibilityService() {
         }
         val s = if (phase == 1) (transSentence ?: orig) else orig
         if (speechRuns.isEmpty() || speechRunIndex !in speechRuns.indices) {
-            speechRuns = TextUtil.splitLanguageRuns(s.text)
+            // A translation is already assigned a target language. Do not run mixed-
+            // language detection over it: transliterated names/terms inside an English
+            // translation can otherwise trigger Arabic voice switches mid-sentence.
+            speechRuns = if (phase == 1) listOf(s.text to s.lang)
+                else TextUtil.splitLanguageRuns(s.text)
             speechRunIndex = 0
             speechRunStart = 0
             // On resume, find the run containing the saved sentence offset.
