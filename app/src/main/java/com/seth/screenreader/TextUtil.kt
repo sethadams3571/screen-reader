@@ -33,6 +33,18 @@ object TextUtil {
      */
     fun splitLanguageRuns(text: String): List<Pair<String, String>> {
         if (text.isEmpty()) return emptyList()
+
+        // A Latin-script passage containing scholarly Arabic transliteration markers
+        // is one transliteration passage, not a word-by-word mixture of English and
+        // Arabic. In particular, ordinary transliteration words such as "wa-law",
+        // "min", and "anfusakum" have no special marker and must stay with the
+        // marked words around them. Keep the complete passage in one Arabic-voice run.
+        val containsArabicScript = text.any { isArabicChar(it) }
+        val containsTransliterationMarker = text.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
+        if (!containsArabicScript && containsTransliterationMarker) {
+            return listOf(text to "ar-latn")
+        }
+
         val out = ArrayList<Pair<String, String>>()
         // Keep every separator exactly as supplied; classify each non-space token.
         val pieces = Regex("\\s+|[^\\s]+")
