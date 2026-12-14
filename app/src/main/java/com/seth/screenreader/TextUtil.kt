@@ -19,6 +19,54 @@ object TextUtil {
         return if (ar > other) "ar" else "en"
     }
 
+    /** One stretch of a single script (Arabic or English) inside a sentence. */
+    class Run(val lang: String, val text: String, val start: Int)
+
+    // 1 = Arabic script or Arabic-Indic digits, 0 = other letters, -1 = neutral
+    // (spaces, punctuation and Western digits stay with the run they follow).
+    private fun scriptOf(ch: Char): Int = when {
+        isArabicChar(ch) || ch in '٠'..'٩' -> 1
+        ch.isLetter() -> 0
+        else -> -1
+    }
+
+    /**
+     * Splits [s] into consecutive Arabic and English runs, so each can be spoken
+     * with a matching voice. [Run.start] is the run's index inside [s].
+     */
+    fun splitRuns(s: String): List<Run> {
+        val out = ArrayList<Run>()
+        if (s.isEmpty()) return out
+        var runStart = 0
+        var cur = -1
+        for (i in s.indices) {
+            val sc = scriptOf(s[i])
+            if (sc >= 0) {
+                if (cur >= 0 && sc != cur) {
+                    addRun(s, runStart, i, out)
+                    runStart = i
+                }
+                cur = sc
+            }
+        }
+        addRun(s, runStart, s.length, out)
+        return out
+    }
+
+    private fun addRun(s: String, start: Int, end: Int, out: MutableList<Run>) {
+        val t = s.substring(start, end).trim()
+        if (t.isEmpty()) return
+        var lang = "en"
+        for (ch in t) {
+            val sc = scriptOf(ch)
+            if (sc >= 0) {
+                lang = if (sc == 1) "ar" else "en"
+                break
+            }
+        }
+        out.add(Run(lang, t, start))
+    }
+
     private fun hasContent(s: String): Boolean = s.any { it.isLetterOrDigit() }
 
     /** Key used to recognise a sentence that has already been queued. */

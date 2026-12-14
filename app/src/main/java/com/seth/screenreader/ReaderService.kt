@@ -94,6 +94,12 @@ class ReaderService : AccessibilityService() {
     private var lastPkg: String? = null
     private var arabicWarned = false
 
+    // Mixed Arabic/English sentences: the runs of the current sentence still to be
+    // spoken, each with its own voice. runBase is where those runs start inside the
+    // full spoken sentence, so highlighting and pause/resume stay in step.
+    private var pendingRuns: ArrayDeque<TextUtil.Run>? = null
+    private var runBase = 0
+
     private lateinit var wm: WindowManager
     private var overlay: View? = null
     private var playBtn: TextView? = null
@@ -525,11 +531,13 @@ class ReaderService : AccessibilityService() {
             return
         }
         neuralMode = false
-        if (!applyVoice(s.lang)) {
-            if (s.lang == "ar" && !arabicWarned) {
-                arabicWarned = true
-                toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
-            }
+        val say = spoken(s)
+        val start = if (baseOffset in 1 until say.length) baseOffset else {
+            baseOffset = 0
+            0
+        }
+        if (!speakRunsFrom(say, start)) {
+            // No voice could speak any part of this sentence: skip it.
             phase = 0
             transSentence = null
             idx++
@@ -537,23 +545,53 @@ class ReaderService : AccessibilityService() {
             handler.post { speakNext() }
             return
         }
-        val say = spoken(s)
-        val text = if (baseOffset in 1 until say.length) say.substring(baseOffset) else {
-            baseOffset = 0
-            say
-        }
-        curOffset = baseOffset
-        gen++
-        val id = "u$gen"
-        currentId = id
-        tts?.setSpeechRate(Prefs.rate(this))
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
         updateHighlight()
         if (idx == queue.size - 1) maybeAutoScroll()
     }
 
+    /**
+     * Speaks [say] (the spoken form of the current sentence) from character [start],
+     * splitting it into Arabic and English runs so each run is spoken with a matching
+     * voice. Returns false when no part of it could be spoken.
+     */
+    private fun speakRunsFrom(say: String, start: Int): Boolean {
+        runBase = start
+        val rest = if (start in 1 until say.length) say.substring(start) else say
+        pendingRuns = ArrayDeque(TextUtil.splitRuns(rest))
+        return speakNextRun()
+    }
+
+    /** Speaks the next pending run of the current sentence; false when none are left. */
+    private fun speakNextRun(): Boolean {
+        val runs = pendingRuns ?: return false
+        while (true) {
+            val run = runs.pollFirst()
+            if (run == null) {
+                pendingRuns = null
+                return false
+            }
+            if (!applyVoice(run.lang)) {
+                if (run.lang == "ar" && !arabicWarned) {
+                    arabicWarned = true
+                    toast("No Arabic voice installed. Open the app > Voice engine settings to add one.")
+                }
+                continue
+            }
+            baseOffset = runBase + run.start
+            curOffset = baseOffset
+            gen++
+            val id = "u$gen"
+            currentId = id
+            tts?.setSpeechRate(Prefs.rate(this))
+            tts?.speak(run.text, TextToSpeech.QUEUE_FLUSH, null, id)
+            return true
+        }
+    }
+
     private fun onUtteranceDone(id: String?) {
         if (state != State.PLAYING || id == null || id != currentId) return
+        // More runs of this sentence are waiting: speak the next one.
+        if (speakNextRun()) return
         if (phase == 0 && translateOn() && idx < queue.size) {
             beginTranslationPhase()
             return
@@ -720,6 +758,7 @@ class ReaderService : AccessibilityService() {
     private fun stopSpeech() {
         tts?.stop()
         waitingKey = null
+        pendingRuns = null
         neuralMode = false
         neural.stop()
     }
@@ -782,16 +821,10 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun speakSystemOnly(s: Sentence) {
-        if (!applyVoice(s.lang)) {
+        if (!speakRunsFrom(spoken(s), 0)) {
             idx++
             handler.post { speakNext() }
-            return
         }
-        gen++
-        val id = "u$gen"
-        currentId = id
-        tts?.setSpeechRate(Prefs.rate(this))
-        tts?.speak(spoken(s), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     private fun startPlayback(key: String) {
