@@ -112,9 +112,46 @@ object TextUtil {
         return out.toString()
     }
 
-    /** Normalize the scholarly long-u marker for English TTS, without changing displayed text. */
-    fun normalizeMacronUForTts(input: String): String =
-        input.replace("ū", "oo").replace("Ū", "Oo")
+    /**
+     * Convert scholarly Arabic transliteration to plain speakable Latin text for English TTS.
+     * This changes only the string sent to TTS; displayed/highlighted text remains untouched.
+     * Long vowels are expanded, marked consonants are simplified, and scholarly separators
+     * and modifier letters are prevented from being read aloud as names of symbols.
+     */
+    fun normalizeMacronUForTts(input: String): String {
+        val out = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                'ā' -> out.append("aa"); 'Ā' -> out.append("Aa")
+                'ī' -> out.append("ee"); 'Ī' -> out.append("Ee")
+                'ū' -> out.append("oo"); 'Ū' -> out.append("Oo")
+                'ḫ' -> out.append("kh"); 'Ḫ' -> out.append("Kh")
+                'ġ' -> out.append("gh"); 'Ġ' -> out.append("Gh")
+                'š' -> out.append("sh"); 'Š' -> out.append("Sh")
+                'ṯ' -> out.append("th"); 'Ṯ' -> out.append("Th")
+                'ḏ' -> out.append("dh"); 'Ḏ' -> out.append("Dh")
+                'ḥ' -> out.append('h'); 'Ḥ' -> out.append('H')
+                'ṣ' -> out.append('s'); 'Ṣ' -> out.append('S')
+                'ḍ' -> out.append('d'); 'Ḍ' -> out.append('D')
+                'ṭ' -> out.append('t'); 'Ṭ' -> out.append('T')
+                'ẓ' -> out.append('z'); 'Ẓ' -> out.append('Z')
+                'ʿ', 'ʾ', 'ʻ', 'ʼ', 'ˈ', 'ˌ' -> { /* scholarly articulation marks: silent */ }
+                '-', '‐', '‑', '‒', '–', '—' -> out.append(' ')
+                else -> {
+                    val decomposed = java.text.Normalizer.normalize(ch.toString(), java.text.Normalizer.Form.NFD)
+                    for (part in decomposed) {
+                        val type = Character.getType(part)
+                        if (type != Character.NON_SPACING_MARK.toInt() &&
+                            type != Character.COMBINING_SPACING_MARK.toInt() &&
+                            type != Character.ENCLOSING_MARK.toInt()) {
+                            out.append(part)
+                        }
+                    }
+                }
+            }
+        }
+        return out.toString().replace(Regex("\\s+"), " ").trim()
+    }
 
     /** Key used to recognise a sentence that has already been queued. */
     fun key(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
