@@ -9,70 +9,52 @@ object TextUtil {
         ch in '؀'..'ۿ' || ch in 'ݐ'..'ݿ' ||
             ch in 'ﭐ'..'﷿' || ch in 'ﹰ'..'﻿'
 
-    /** "ar" if the sentence is mostly Arabic script, otherwise "en". */
+    /** Select language strictly from the writing system: Arabic script => Arabic; Latin script => English. */
     fun langOf(s: String): String {
-        var ar = 0
-        var other = 0
+        var arabicLetters = 0
+        var latinLetters = 0
         for (ch in s) {
-            if (isArabicChar(ch)) ar++ else if (ch.isLetter()) other++
+            if (!ch.isLetter()) continue
+            when {
+                isArabicChar(ch) -> arabicLetters++
+                ch in 'A'..'Z' || ch in 'a'..'z' || ch.code > 127 && Character.UnicodeScript.of(ch.code) == Character.UnicodeScript.LATIN -> latinLetters++
+            }
         }
-        // Qur’an transliteration is Latin-script text, but semantically Arabic.
-        // Recognize scholarly transliteration here as Arabic so translation direction
-        // remains Arabic -> English instead of incorrectly requesting Arabic output.
-        val hasScholarlyArabicMarker = s.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
-        return if (ar > other || hasScholarlyArabicMarker) "ar" else "en"
+        return if (arabicLetters > latinLetters) "ar" else "en"
     }
 
     private fun hasContent(s: String): Boolean = s.any { it.isLetterOrDigit() }
 
-
-    /**
-     * Split mixed text into consecutive Arabic, transliterated-Arabic and English runs.
-     * A Latin-only passage containing scholarly Arabic transliteration marks is treated
-     * as one transliteration passage, including ordinary unmarked words within it.
+    /** Split only by writing system. Every Latin-script word, including Arabic transliteration,
+     * is sent to the English voice. Arabic-script words are sent to the Arabic voice.
+     * Spaces and punctuation stay attached to the surrounding run and never trigger a switch.
      */
     fun splitLanguageRuns(text: String): List<Pair<String, String>> {
         if (text.isEmpty()) return emptyList()
         val out = ArrayList<Pair<String, String>>()
-        // Keep every separator exactly as supplied; classify each non-space token.
-        val pieces = Regex("\\s+|[^\\s]+")
-        val tokens = pieces.findAll(text).map { it.value }.toList()
-        // A transliteration section is a passage-level unit, not a collection of
-        // individually marked words. Qur'anic transliteration commonly has ordinary
-        // Latin words (e.g. "wa-law", "min", "lahum") between marked forms.
-        // If this text contains scholarly Arabic transliteration marks and no Arabic
-        // script, classify every non-space token in the passage as transliteration.
-        val hasScholarlyMarker = text.any { it in "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ" }
-        val containsArabicScript = text.any { isArabicChar(it) }
-        val wholePassageIsTransliteration = hasScholarlyMarker && !containsArabicScript
+        val tokens = Regex("\\s+|[^\\s]+").findAll(text).map { it.value }.toList()
         var currentLang: String? = null
         val current = StringBuilder()
-        for (i in tokens.indices) {
-            val token = tokens[i]
-            val lang = if (token.all { it.isWhitespace() }) null else when {
-                token.any { isArabicChar(it) } -> "ar"
-                wholePassageIsTransliteration -> "ar-latn"
-                else -> "en"
+        for (token in tokens) {
+            val hasArabic = token.any { it.isLetter() && isArabicChar(it) }
+            val hasLatin = token.any {
+                it.isLetter() && (it in 'A'..'Z' || it in 'a'..'z' ||
+                    (it.code > 127 && Character.UnicodeScript.of(it.code) == Character.UnicodeScript.LATIN))
             }
-            if (lang == null) {
-                current.append(token)
-                continue
+            val lang = when {
+                hasArabic -> "ar"
+                hasLatin -> "en"
+                else -> null // punctuation/whitespace belongs to the current run
             }
-            if (currentLang != null && currentLang != lang) {
+            if (lang != null && currentLang != null && lang != currentLang) {
                 out.add(current.toString() to currentLang)
                 current.setLength(0)
             }
-            currentLang = lang
+            if (lang != null) currentLang = lang
             current.append(token)
         }
         if (current.isNotEmpty()) out.add(current.toString() to (currentLang ?: "en"))
         return out
-    }
-
-    private fun isArabicTransliteration(token: String): Boolean {
-        // These characters are distinctive in scholarly Arabic transliteration.
-        val markers = "āīūṭḥṣḍẓʿʾṯḏšġḫĀĪŪṬḤṢḌẒ"
-        return token.any { it in markers }
     }
 
     /** Convert marked Latin Arabic transliteration to vocalized Arabic for TTS only. */
