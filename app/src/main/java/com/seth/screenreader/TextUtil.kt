@@ -112,6 +112,10 @@ object TextUtil {
         return out.toString()
     }
 
+    /** Normalize the scholarly long-u marker for English TTS, without changing displayed text. */
+    fun normalizeMacronUForTts(input: String): String =
+        input.replace("ū", "oo").replace("Ū", "Oo")
+
     /** Key used to recognise a sentence that has already been queued. */
     fun key(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
 

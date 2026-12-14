@@ -576,7 +576,11 @@ class ReaderService : AccessibilityService() {
         val id = "u$gen"
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
-        val speechText = if (runLang == "ar-latn") TextUtil.transliterationToArabic(text) else text
+        val speechText = when (runLang) {
+            "ar-latn" -> TextUtil.transliterationToArabic(text)
+            "en" -> TextUtil.normalizeMacronUForTts(text)
+            else -> text
+        }
         tts?.speak(Pron.apply(this, speechText, if (runLang == "ar-latn") "ar" else runLang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
@@ -780,7 +784,11 @@ class ReaderService : AccessibilityService() {
 
     /** What the voice is actually given: the sentence with the pronunciation rules applied. */
     private fun spoken(s: Sentence): String {
-        val text = if (s.lang == "ar-latn") TextUtil.transliterationToArabic(s.text) else s.text
+        val text = when (s.lang) {
+            "ar-latn" -> TextUtil.transliterationToArabic(s.text)
+            "en" -> TextUtil.normalizeMacronUForTts(s.text)
+            else -> s.text
+        }
         return Pron.apply(this, text, if (s.lang == "ar-latn") "ar" else s.lang)
     }
 
@@ -847,7 +855,11 @@ class ReaderService : AccessibilityService() {
         val id = "u$gen"
         currentId = id
         tts?.setSpeechRate(Prefs.rate(this))
-        val speechText = if (s.lang == "ar-latn") TextUtil.transliterationToArabic(s.text) else s.text
+        val speechText = when (s.lang) {
+            "ar-latn" -> TextUtil.transliterationToArabic(s.text)
+            "en" -> TextUtil.normalizeMacronUForTts(s.text)
+            else -> s.text
+        }
         tts?.speak(Pron.apply(this, speechText, if (s.lang == "ar-latn") "ar" else s.lang), TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
