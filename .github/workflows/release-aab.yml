@@ -1,0 +1,61 @@
+name: Build signed AAB (Google Play)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the signing secrets exist
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            if [ -z "${!v}" ]; then echo "::error::Missing secret $v. Run 'Make upload key' first and create the secrets."; exit 1; fi
+          done
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Download the speech library (newest sherpa-onnx AAR)
+        run: |
+          mkdir -p app/libs
+          NAME=$(curl -fsSL "https://huggingface.co/api/models/csukuangfj/sherpa-onnx-libs/tree/main/android/aar" | python3 -c "
+          import sys, json, re
+          files = [f['path'] for f in json.load(sys.stdin) if re.search(r'sherpa-onnx-\d+\.\d+\.\d+\.aar$', f['path'])]
+          files.sort(key=lambda p: tuple(int(x) for x in re.findall(r'\d+', p.split('/')[-1])))
+          print(files[-1])
+          ")
+          echo "Using $NAME"
+          curl -fsSL -o app/libs/sherpa-onnx.aar "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/$NAME"
+
+      - name: Restore the upload key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+
+      - name: Build the release bundle
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: gradle --no-daemon bundleRelease -PversionCode=${{ github.run_number }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-reader-aab
+          path: app/build/outputs/bundle/release/app-release.aab
