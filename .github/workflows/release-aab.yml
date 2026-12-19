@@ -51,7 +51,10 @@ jobs:
           PW=$(printf '%s' "$KEYSTORE_PASSWORD_RAW" | tr -d '[:space:]')
           echo "::add-mask::$PW"
           printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/upload.jks"
+          echo "Password length: ${#PW} (expected 32)"
+          echo "Keystore file size: $(stat -c %s "$RUNNER_TEMP/upload.jks") bytes (expected about 2500 to 3500)"
           if ! keytool -list -keystore "$RUNNER_TEMP/upload.jks" -storepass "$PW" > "$RUNNER_TEMP/keys.txt" 2>&1; then
+            sed 's/^/keytool: /' "$RUNNER_TEMP/keys.txt" | head -n 3
             echo "::error::Cannot open the keystore. The KEYSTORE_BASE64 text is incomplete or KEYSTORE_PASSWORD does not match it. Recreate both from the same 'Make upload key' run."
             exit 1
           fi
