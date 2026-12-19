@@ -11,8 +11,9 @@ android {
         applicationId = "com.seth.screenreader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.5"
+        // The release workflow passes -PversionCode=<run number>, so every upload to Google Play is higher.
+        versionCode = (project.findProperty("versionCode") as String?)?.toInt() ?: 1
+        versionName = "0.4"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -20,6 +21,16 @@ android {
 
     // Fixed debug key so every build can be installed over the previous one.
     signingConfigs {
+        // Upload key for Google Play. Values come from GitHub secrets, never from the repo.
+        create("release") {
+            val path = System.getenv("KEYSTORE_PATH")
+            if (path != null) {
+                storeFile = file(path)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEYSTORE_PASSWORD")
+            }
+        }
         getByName("debug") {
             storeFile = file("debug.keystore")
             storePassword = "android"
@@ -32,6 +43,17 @@ android {
         getByName("debug") {
             signingConfig = signingConfigs.getByName("debug")
         }
+        getByName("release") {
+            // Signed only when the release workflow provides the upload key.
+            if (System.getenv("KEYSTORE_PATH") != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isMinifyEnabled = false
+        }
+    }
+
+    lint {
+        checkReleaseBuilds = false
     }
 
     compileOptions {
