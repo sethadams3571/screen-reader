@@ -13,9 +13,8 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD; do
             if [ -z "${!v}" ]; then echo "::error::Missing secret $v. Run 'Make upload key' first and create the secrets."; exit 1; fi
           done
 
@@ -43,16 +42,27 @@ jobs:
           echo "Using $NAME"
           curl -fsSL -o app/libs/sherpa-onnx.aar "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/$NAME"
 
-      - name: Restore the upload key
+      - name: Restore and check the upload key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          KEYSTORE_PASSWORD_RAW: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          # Remove any spaces or line breaks that came along when the secrets were pasted.
+          PW=$(printf '%s' "$KEYSTORE_PASSWORD_RAW" | tr -d '[:space:]')
+          echo "::add-mask::$PW"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/upload.jks"
+          if ! keytool -list -keystore "$RUNNER_TEMP/upload.jks" -storepass "$PW" > "$RUNNER_TEMP/keys.txt" 2>&1; then
+            echo "::error::Cannot open the keystore. The KEYSTORE_BASE64 text is incomplete or KEYSTORE_PASSWORD does not match it. Recreate both from the same 'Make upload key' run."
+            exit 1
+          fi
+          ALIAS=$(grep PrivateKeyEntry "$RUNNER_TEMP/keys.txt" | head -n1 | cut -d, -f1 | tr -d '[:space:]')
+          if [ -z "$ALIAS" ]; then echo "::error::No signing key found inside the keystore."; exit 1; fi
+          echo "Key found in keystore (alias has ${#ALIAS} characters)"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
       - name: Build the release bundle
-        env:
-          KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: gradle --no-daemon bundleRelease -PversionCode=${{ github.run_number }}
 
       - uses: actions/upload-artifact@v4
