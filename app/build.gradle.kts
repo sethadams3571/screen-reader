@@ -8,7 +8,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.seth.screenreader"
+        applicationId = "com.aren_screen_reader.pilot"
         minSdk = 26
         targetSdk = 34
         // The release workflow passes -PversionCode=<run number>, so every upload to Google Play is higher.
