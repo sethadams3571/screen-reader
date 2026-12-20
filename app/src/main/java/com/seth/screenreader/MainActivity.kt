@@ -193,6 +193,18 @@ class MainActivity : Activity() {
         wide = resources.configuration.screenWidthDp >= 840
         buildShell()
 
+        // Android 16 uses the new back gesture handling, which no longer calls onBackPressed().
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                android.window.OnBackInvokedCallback {
+                    if (!wide && lastPage in pages.indices) showMenu()
+                    else if (isTaskRoot) moveTaskToBack(true)
+                    else finish()
+                }
+            )
+        }
+
         // Android 13+ needs permission to show the lock-screen / notification controls.
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -230,6 +242,19 @@ class MainActivity : Activity() {
             if (lastPage in pages.indices) showPage(lastPage) else showMenu()
         }
         setContentView(root)
+        // Android 15+ draws apps edge to edge, under the status and navigation bars (and the
+        // keyboard), so pad the screen by the bars to keep the content clear of them.
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val b = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout() or
+                        android.view.WindowInsets.Type.ime()
+                )
+                v.setPadding(b.left, b.top, b.right, b.bottom)
+                insets
+            }
+        }
     }
 
     private fun buildSidebar(): View {
