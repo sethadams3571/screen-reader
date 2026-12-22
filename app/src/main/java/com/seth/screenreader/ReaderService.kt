@@ -231,6 +231,19 @@ class ReaderService : AccessibilityService() {
             return
         }
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && area != null) scheduleAreaCheck()
+        // The box stays locked to the text when the person scrolls (not during the reader's own scrolling).
+        if (e.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && area != null &&
+            !areaEdit && !areaDraw && !scrollPending
+        ) {
+            val p = e.packageName?.toString()
+            if (p != null && p != packageName && !p.startsWith("com.android.systemui")) {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    pendDx += e.scrollDeltaX
+                    pendDy += e.scrollDeltaY
+                }
+                scheduleReanchor()
+            }
+        }
         if (state == State.IDLE) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
@@ -707,6 +720,14 @@ class ReaderService : AccessibilityService() {
     // ---------------------------------------------------------------- controls
 
     fun togglePlay() {
+        // Pressing play while adjusting the box locks the box in and reads inside it.
+        if (areaEdit) finishAreaEdit()
+        if (areaDirty) {
+            areaDirty = false
+            toast("Reading only this area")
+            if (state != State.IDLE) restartForArea() else startFresh()
+            return
+        }
         when (state) {
             State.PLAYING -> pauseNow()
             State.PAUSED -> resumeNow()
@@ -874,6 +895,7 @@ class ReaderService : AccessibilityService() {
     }
 
     fun startFresh() {
+        areaDirty = false
         stopSpeech()
         currentId = null
         queue.clear()
@@ -1297,20 +1319,35 @@ class ReaderService : AccessibilityService() {
     private var highlightLp: WindowManager.LayoutParams? = null
 
     private var areaDraw = false
+    private var areaEdit = false          // the box is on screen to be moved / resized
+    private var areaDirty = false         // the box changed since the text was last read
+    private var editStart: RectF? = null  // where the box was when editing began (null = newly drawn)
     private var area: RectF? = null
     private var areaBtnRef: TextView? = null
+
+    /** A piece of text inside the box, remembered so the box can follow it when the page scrolls. */
+    private class Anchor(val text: String, val r: Rect)
+
+    private var anchors: MutableList<Anchor> = ArrayList()
+    private var pendDx = 0
+    private var pendDy = 0
+    private var reanchorScheduled = false
+    private val reanchorRun = Runnable {
+        reanchorScheduled = false
+        doReanchor()
+    }
 
     /** Applies tap mode / area-drawing mode to the full-screen window (touchable only in those modes). */
     private fun applyMode() {
         val hv = highlightView ?: return
         val lp = highlightLp ?: return
-        val on = selectMode || areaDraw
+        val on = selectMode || areaDraw || areaEdit
         var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         if (!on) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         lp.flags = f
-        hv.mode = if (areaDraw) 2 else if (selectMode) 1 else 0
+        hv.mode = if (areaDraw) 2 else if (areaEdit) 3 else if (selectMode) 1 else 0
         hv.area = area
         try {
             wm.updateViewLayout(hv, lp)
@@ -1318,12 +1355,15 @@ class ReaderService : AccessibilityService() {
         }
         hv.invalidate()
         tapBtnRef?.text = if (selectMode) "Tap ✓" else "Tap"
-        areaBtnRef?.text = if (area != null || areaDraw) "Area ✓" else "Area"
+        areaBtnRef?.text = if (areaEdit) "Done" else if (area != null || areaDraw) "Area ✓" else "Area"
     }
 
     private fun setSelectMode(on: Boolean) {
         selectMode = on
-        if (on) areaDraw = false
+        if (on) {
+            areaDraw = false
+            if (areaEdit) finishAreaEdit()
+        }
         applyMode()
         if (on) {
             toast("Tap mode: tap a sentence to read from there. Long-press a word to add a pronunciation. Scrolling is off until you tap Tap again.")
@@ -1336,12 +1376,17 @@ class ReaderService : AccessibilityService() {
                 areaDraw = false
                 applyMode()
             }
-            area != null -> {
-                area = null
-                applyMode()
-                toast("Area cleared: reading the whole screen")
-                restartForArea()
+            areaEdit -> {
+                finishAreaEdit()
+                if (areaDirty) {
+                    areaDirty = false
+                    toast("Reading only this area")
+                    if (state != State.IDLE) restartForArea()
+                } else {
+                    toast("Area kept")
+                }
             }
+            area != null -> beginAreaEdit(false)
             else -> {
                 selectMode = false
                 areaDraw = true
@@ -1349,6 +1394,36 @@ class ReaderService : AccessibilityService() {
                 toast("Drag to choose the area to read")
             }
         }
+    }
+
+    /** Shows the box with handles so it can be moved and resized before reading starts. */
+    private fun beginAreaEdit(isNew: Boolean) {
+        selectMode = false
+        areaDraw = false
+        editStart = if (isNew) null else area?.let { RectF(it) }
+        areaEdit = true
+        if (state == State.PLAYING) pauseNow()
+        applyMode()
+        toast("Drag the box to move it, drag its edges or corners to resize, then press Play")
+    }
+
+    private fun finishAreaEdit() {
+        if (!areaEdit) return
+        areaEdit = false
+        areaDirty = editStart == null || editStart != area
+        captureAnchors()
+        applyMode()
+    }
+
+    private fun clearArea() {
+        area = null
+        areaEdit = false
+        areaDraw = false
+        areaDirty = false
+        anchors = ArrayList()
+        applyMode()
+        toast("Area cleared: reading the whole screen")
+        restartForArea()
     }
 
     private var areaPkg: String? = null
@@ -1362,6 +1437,9 @@ class ReaderService : AccessibilityService() {
         if (pkg != null && pkg != areaPkg && pkg != packageName && !pkg.startsWith("com.android.systemui")) {
             area = null
             areaDraw = false
+            areaEdit = false
+            areaDirty = false
+            anchors = ArrayList()
             applyMode()
             toast("Area cleared (you left that app)")
         }
@@ -1378,16 +1456,124 @@ class ReaderService : AccessibilityService() {
         } catch (e: Exception) {
             null
         }
+        // Make sure the box is big enough to grab.
+        val m = 90 * resources.displayMetrics.density
+        if (r.width() < m) {
+            val c = r.centerX()
+            r.left = c - m / 2
+            r.right = c + m / 2
+        }
+        if (r.height() < m) {
+            val c = r.centerY()
+            r.top = c - m / 2
+            r.bottom = c + m / 2
+        }
         area = r
-        areaDraw = false
-        applyMode()
-        toast("Reading only this area")
-        restartForArea()
+        anchors = ArrayList()
+        beginAreaEdit(true)
     }
 
     private fun restartForArea() {
         if (state == State.IDLE) return
         if (ocrMode) startOcr() else startFresh()
+    }
+
+    // ---- keep the box locked to its text while the page scrolls
+
+    private fun gatherTexts(n: AccessibilityNodeInfo?, out: MutableList<Pair<String, Rect>>, depth: Int) {
+        if (n == null || depth > 60 || !n.isVisibleToUser) return
+        val t = n.text?.toString()
+        if (!t.isNullOrBlank() && !n.isPassword) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            out.add(Pair(t, r))
+        }
+        for (i in 0 until n.childCount) gatherTexts(n.getChild(i), out, depth + 1)
+    }
+
+    /** Remembers the longest pieces of text inside the box. */
+    private fun captureAnchors() {
+        anchors = ArrayList()
+        val a = area ?: return
+        val root = rootInActiveWindow ?: return
+        val all = ArrayList<Pair<String, Rect>>()
+        gatherTexts(root, all, 0)
+        val inside = all
+            .filter { (t, r) -> t.length >= 4 && a.contains(r.centerX().toFloat(), r.centerY().toFloat()) }
+            .sortedByDescending { it.first.length }
+            .take(8)
+        for ((t, r) in inside) anchors.add(Anchor(t, Rect(r)))
+        pendDx = 0
+        pendDy = 0
+    }
+
+    private fun scheduleReanchor() {
+        if (reanchorScheduled) return
+        reanchorScheduled = true
+        handler.postDelayed(reanchorRun, 90)
+    }
+
+    /** Finds the remembered text again and moves the box by however far that text moved. */
+    private fun doReanchor() {
+        val a = area ?: return
+        if (areaEdit || areaDraw) {
+            pendDx = 0
+            pendDy = 0
+            return
+        }
+        var dx = 0
+        var dy = 0
+        var found = false
+        val root = rootInActiveWindow
+        if (root != null && anchors.isNotEmpty()) {
+            val all = ArrayList<Pair<String, Rect>>()
+            gatherTexts(root, all, 0)
+            val byText = HashMap<String, MutableList<Rect>>()
+            for ((t, r) in all) byText.getOrPut(t) { ArrayList() }.add(r)
+            val matched = arrayOfNulls<Rect>(anchors.size)
+            val dxs = ArrayList<Int>()
+            val dys = ArrayList<Int>()
+            for ((i, an) in anchors.withIndex()) {
+                val cands = byText[an.text] ?: continue
+                var best: Rect? = null
+                var bd = Long.MAX_VALUE
+                for (c in cands) {
+                    val d = Math.abs(c.top - an.r.top).toLong() + Math.abs(c.left - an.r.left)
+                    if (d < bd) {
+                        bd = d
+                        best = c
+                    }
+                }
+                if (best != null) {
+                    matched[i] = best
+                    dxs.add(best.left - an.r.left)
+                    dys.add(best.top - an.r.top)
+                }
+            }
+            if (dys.isNotEmpty()) {
+                dxs.sort()
+                dys.sort()
+                dx = dxs[dxs.size / 2]
+                dy = dys[dys.size / 2]
+                found = true
+                for ((i, an) in anchors.withIndex()) {
+                    val m = matched[i]
+                    if (m != null) an.r.set(m) else an.r.offset(dx, dy)
+                }
+            }
+        }
+        if (!found && Build.VERSION.SDK_INT >= 28 && (Math.abs(pendDx) > 3 || Math.abs(pendDy) > 3)) {
+            // None of the remembered text is on screen: use the scroll distance the app reported.
+            dx = -pendDx
+            dy = -pendDy
+            for (an in anchors) an.r.offset(dx, dy)
+        }
+        pendDx = 0
+        pendDy = 0
+        if (dx != 0 || dy != 0) {
+            a.offset(dx.toFloat(), dy.toFloat())
+            highlightView?.invalidate()
+        }
     }
 
     private fun nodeAt(n: AccessibilityNodeInfo?, x: Int, y: Int, depth: Int): AccessibilityNodeInfo? {
@@ -1535,6 +1721,8 @@ class ReaderService : AccessibilityService() {
             toast("Download the OCR data first (Screen Reader app > Images and scans)")
             return
         }
+        if (areaEdit) finishAreaEdit()
+        areaDirty = false
         setSelectMode(false)
         stopSpeech()
         currentId = null
@@ -1787,9 +1975,17 @@ class ReaderService : AccessibilityService() {
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG)
         private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG)
         private val hintText = Paint(Paint.ANTI_ALIAS_FLAG)
-        var mode = 0   // 0 normal, 1 tap mode, 2 drawing an area
+        var mode = 0   // 0 normal, 1 tap mode, 2 drawing an area, 3 moving / resizing the area
         var area: RectF? = null
         var onArea: ((RectF) -> Unit)? = null
+        var onAreaClear: (() -> Unit)? = null
+        private var dragKind = 0   // 1 move the box, 2 resize it, 3 pressing the clear button
+        private var edgeMask = 0   // 1 left, 2 top, 4 right, 8 bottom
+        private var lastX = 0f
+        private var lastY = 0f
+        private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val clearBg = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val clearX = Paint(Paint.ANTI_ALIAS_FLAG)
         private var dragRect: RectF? = null
         private var ax = 0f
         private var ay = 0f
@@ -1821,6 +2017,12 @@ class ReaderService : AccessibilityService() {
             areaPaint.strokeWidth = 3 * d
             areaPaint.color = 0xFF81C995.toInt()
             dragPaint.color = 0x3381C995
+            handlePaint.color = 0xFF81C995.toInt()
+            clearBg.color = 0xFFD93025.toInt()
+            clearX.color = 0xFFFFFFFF.toInt()
+            clearX.style = Paint.Style.STROKE
+            clearX.strokeWidth = 3 * d
+            clearX.strokeCap = Paint.Cap.ROUND
             hintBg.color = 0xEE202124.toInt()
             hintText.color = 0xFFE8EAED.toInt()
             hintText.textSize = 15 * d
@@ -1861,8 +2063,76 @@ class ReaderService : AccessibilityService() {
                     }
                     return true
                 }
+                3 -> return onEditTouch(event)
                 else -> return false
             }
+        }
+
+        private fun clampTo(v: Float, lo: Float, hi: Float): Float = if (hi < lo) lo else Math.min(Math.max(v, lo), hi)
+
+        /** Move the box by dragging inside it, resize it by dragging an edge or corner, clear it with the red x. */
+        private fun onEditTouch(event: MotionEvent): Boolean {
+            val a = area ?: return true
+            val d = resources.displayMetrics.density
+            val loc = IntArray(2)
+            getLocationOnScreen(loc)
+            val minX = loc[0].toFloat()
+            val maxX = (loc[0] + width).toFloat()
+            val minY = loc[1].toFloat()
+            val maxY = (loc[1] + height).toFloat()
+            val minS = 90 * d
+            val x = event.rawX
+            val y = event.rawY
+            val cx = a.right - 28 * d
+            val cy = a.top + 28 * d
+            val onClear = Math.hypot((x - cx).toDouble(), (y - cy).toDouble()) <= 22 * d
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = x
+                    lastY = y
+                    dragKind = 0
+                    edgeMask = 0
+                    if (onClear) {
+                        dragKind = 3
+                    } else {
+                        val s = 26 * d
+                        if (x >= a.left - s && x <= a.right + s && y >= a.top - s && y <= a.bottom + s) {
+                            if (Math.abs(x - a.left) <= s) edgeMask = edgeMask or 1
+                            if (Math.abs(y - a.top) <= s) edgeMask = edgeMask or 2
+                            if (Math.abs(x - a.right) <= s) edgeMask = edgeMask or 4
+                            if (Math.abs(y - a.bottom) <= s) edgeMask = edgeMask or 8
+                            dragKind = if (edgeMask != 0) 2 else 1
+                        }
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = x - lastX
+                    val dy = y - lastY
+                    lastX = x
+                    lastY = y
+                    if (dragKind == 1) {
+                        val w = a.width()
+                        val h = a.height()
+                        val l = clampTo(a.left + dx, minX, maxX - w)
+                        val t = clampTo(a.top + dy, minY, maxY - h)
+                        a.set(l, t, l + w, t + h)
+                    } else if (dragKind == 2) {
+                        if ((edgeMask and 1) != 0) a.left = clampTo(a.left + dx, minX, a.right - minS)
+                        if ((edgeMask and 4) != 0) a.right = clampTo(a.right + dx, a.left + minS, maxX)
+                        if ((edgeMask and 2) != 0) a.top = clampTo(a.top + dy, minY, a.bottom - minS)
+                        if ((edgeMask and 8) != 0) a.bottom = clampTo(a.bottom + dy, a.top + minS, maxY)
+                    }
+                    invalidate()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val wasClear = dragKind == 3 && onClear
+                    dragKind = 0
+                    if (wasClear) onAreaClear?.invoke()
+                    invalidate()
+                }
+                MotionEvent.ACTION_CANCEL -> dragKind = 0
+            }
+            return true
         }
 
         fun setRects(r: List<RectF>) {
@@ -1875,7 +2145,25 @@ class ReaderService : AccessibilityService() {
             getLocationOnScreen(loc)
             val a = area
             if (a != null) {
-                canvas.drawRect(a.left - loc[0], a.top - loc[1], a.right - loc[0], a.bottom - loc[1], areaPaint)
+                val l = a.left - loc[0]
+                val t = a.top - loc[1]
+                val r = a.right - loc[0]
+                val b = a.bottom - loc[1]
+                if (mode == 3) canvas.drawRect(l, t, r, b, dragPaint)
+                canvas.drawRect(l, t, r, b, areaPaint)
+                if (mode == 3) {
+                    val dn = resources.displayMetrics.density
+                    for (px in floatArrayOf(l, r)) for (py in floatArrayOf(t, b)) canvas.drawCircle(px, py, 9 * dn, handlePaint)
+                    canvas.drawCircle((l + r) / 2f, t, 6 * dn, handlePaint)
+                    canvas.drawCircle((l + r) / 2f, b, 6 * dn, handlePaint)
+                    canvas.drawCircle(l, (t + b) / 2f, 6 * dn, handlePaint)
+                    canvas.drawCircle(r, (t + b) / 2f, 6 * dn, handlePaint)
+                    val cx = r - 28 * dn
+                    val cy = t + 28 * dn
+                    canvas.drawCircle(cx, cy, 18 * dn, clearBg)
+                    canvas.drawLine(cx - 6 * dn, cy - 6 * dn, cx + 6 * dn, cy + 6 * dn, clearX)
+                    canvas.drawLine(cx - 6 * dn, cy + 6 * dn, cx + 6 * dn, cy - 6 * dn, clearX)
+                }
             }
             val dr = dragRect
             if (dr != null) {
@@ -1886,6 +2174,7 @@ class ReaderService : AccessibilityService() {
                 val d = resources.displayMetrics.density
                 canvas.drawRect(2 * d, 2 * d, width - 2 * d, height - 2 * d, edge)
                 val msg = if (mode == 2) "Drag a box over the part you want read"
+                else if (mode == 3) "Move or resize the box, then press Play"
                 else "Tap a sentence to read from it  ·  long-press a word to add a pronunciation"
                 val w = hintText.measureText(msg) + 36 * d
                 val top = 14 * d
@@ -1921,6 +2210,7 @@ class ReaderService : AccessibilityService() {
         hv.onTap = { x, y -> onTapAt(x, y) }
         hv.onLong = { x, y -> onLongPressAt(x, y) }
         hv.onArea = { r -> onAreaChosen(r) }
+        hv.onAreaClear = { clearArea() }
         highlightLp = lp
         try {
             wm.addView(hv, lp)

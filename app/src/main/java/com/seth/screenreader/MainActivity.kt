@@ -496,7 +496,7 @@ class MainActivity : Activity() {
                     "OCR  read a picture or scan\n" +
                     "Tr  translation on/off\n" +
                     "Tap  tap a sentence to read from there, long-press a word to add a pronunciation\n" +
-                    "Area  read only a box you draw\n" +
+                    "Area  read only a box you draw. Move or resize it, then press Play. The box follows the text when you scroll. Tap Done to lock it in\n" +
                     "Zz  sleep timer\n" +
                     "■  stop     ✕  hide the bar     −/+  shrink or expand it\n" +
                     "Drag the ⋮⋮ handle to move the bar.",
